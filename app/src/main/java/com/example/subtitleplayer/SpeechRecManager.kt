@@ -24,7 +24,7 @@ import java.util.Locale
 import kotlin.math.floor
 
 /**
- * 歌词识别（日语特化，sherpa-onnx 离线 zipformer）。
+ * 歌词识别（sherpa-onnx 离线 zipformer，支持日 / 中 / 韩三语）。
  *
  * 2.0 改进：
  * - 模型下载按「角色 + 候选文件名」解析（HF 镜像仓库的 joiner 只有 fp32 版，

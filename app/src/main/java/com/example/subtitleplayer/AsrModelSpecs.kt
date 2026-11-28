@@ -105,7 +105,45 @@ object AsrModelSpecs {
         needsBpeModel = true
     )
 
-    val ALL: List<Spec> = listOf(JA, KO)
+    /**
+     * 中文模型文件清单（3.1.4，实测自 hf-mirror 文件列表与大小）。
+     *
+     * ⚠️ 两处必须照抄，写错会下载失败或识别乱码：
+     * 1. **`joiner` 的 int8 版是坏文件**（实测只有 1074 字节）：必须先试 fp32 那个 4.1 MB 的。
+     *    这与日语相反（日语是 int8 坏了才退 fp32），所以候选顺序不能照搬。
+     * 2. 用 `bpe` 子词切分（`multi-zh-hans` 是多方言汉语、词表大），
+     *    所以必须下 `bpe.model`，`modelingUnit` 填 `bpe`。
+     */
+    private val ZH_FILES = listOf(
+        ModelFile("encoder", listOf("encoder-epoch-20-avg-1.int8.onnx")),
+        ModelFile("decoder", listOf("decoder-epoch-20-avg-1.onnx")),
+        // ⚠️ fp32 在前：int8 版实测是 1074 字节的空壳
+        ModelFile("joiner", listOf("joiner-epoch-20-avg-1.onnx", "joiner-epoch-20-avg-1.int8.onnx")),
+        ModelFile("tokens", listOf("tokens.txt")),
+        ModelFile("bpe", listOf("bpe.model"))
+    )
+
+    /**
+     * 中文模型下载源。
+     *
+     * 只挂了 hf-mirror：实测 huggingface.co 在国内直连不通，挂了也是白等一轮超时。
+     * 若以后通了可以在这里补一条。
+     */
+    private val ZH_SOURCES = listOf(
+        "https://hf-mirror.com/zrjin/sherpa-onnx-zipformer-multi-zh-hans-2023-9-2/resolve/main/"
+    )
+
+    val ZH = Spec(
+        id = "zh",
+        displayName = "中文",
+        sizeMb = 79,
+        files = ZH_FILES,
+        sources = ZH_SOURCES,
+        modelingUnit = "bpe",
+        needsBpeModel = true
+    )
+
+    val ALL: List<Spec> = listOf(JA, ZH, KO)
 
     fun byId(id: String?): Spec = ALL.firstOrNull { it.id == id } ?: JA
 }

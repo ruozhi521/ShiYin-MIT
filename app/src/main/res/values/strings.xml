@@ -186,6 +186,9 @@
     <string name="immersion_seconds_title">沉浸模式进入时间</string>
     <string name="immersion_enabled_title">沉浸模式</string>
     <string name="immersion_hint">播放页停留片刻后自动隐藏控件，只留封面与歌词</string>
+    <!-- 3.1.4：B站「厍子Sama」——沉浸模式下屏幕常亮不熄屏 -->
+    <string name="immersion_keep_screen_on">沉浸时屏幕常亮</string>
+    <string name="immersion_keep_screen_on_hint">进入沉浸后不自动熄屏，退出沉浸恢复系统设置。看长音声时不用一直戳屏幕</string>
     <!-- 3.0.3：沉浸歌词行数（粉丝反馈三条看着难受） -->
     <string name="immersion_lines_title">沉浸歌词行数</string>
     <string name="immersion_lines_one">1 行（只看当前）</string>

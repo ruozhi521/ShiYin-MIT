@@ -24,22 +24,38 @@ object AsrModelRules {
      *
      * 为什么必须**按角色分档**：账本（[SIZES_FILE]）只对**新下载**的文件有效 ——
      * 已经下过、或手动导入过的老用户没有账本，此时唯一能挡的就是这个下限。
-     * 若统一用 256 KB，一个下到 30 MB 就断流的 encoder（真实约 148 MB）
+     * 若统一用 256 KB，一个下到 30 MB 就断流的大模型
      * 照样会被判「已就绪」，加固对这批用户等于没做 —— 而「点生成歌词就闪退」
      * 那位的目录里很可能正是这种半截文件。
      *
-     * 数值取官方那套 `zipformer-ja-reazonspeech` 的**宽松比例**
-     * （encoder ≈ 148 MB / decoder ≈ 11 MB / joiner ≈ 2.6 MB / tokens ≈ 45 KB），
-     * 都留了大余量：宁可漏放一个坏文件，也不误杀一个正常文件
-     * （误杀的代价是让用户白重下 165 MB）。
+     * ## 3.1.4：下限必须跟着**最小的那个模型**走
+     *
+     * 这组数字原先是照日语模型定的（encoder ≈ 148 MB / decoder ≈ 11 MB）。
+     * 后来加了韩语、又加了中文，而它们的模型小得多，于是被自己的下限判成坏文件 ——
+     * 下载明明成功了，界面还显示「未下载」，重下也没用。实测（Range 请求）：
+     *
+     * | 模型 | encoder | decoder | joiner |
+     * |---|---|---|---|
+     * | 日语 | 154.7 MB | 11.7 MB | 10.7 MB |
+     * | 韩语 | **70.7 MB** | 11.3 MB | 10.3 MB |
+     * | 中文 | **69.0 MB** | **5.1 MB** | **4.1 MB** |
+     *
+     * 所以下限取「最小模型 × ~70%」：既能覆盖全部模型，又能挡住下到一半的。
+     * 新下载的文件另有账本精确核对，这层只是老用户/手动导入的兜底。
      */
     fun minBytesFor(name: String): Long {
         val lower = name.lowercase()
         return when {
             lower.endsWith(".txt") -> 1024L
-            lower.startsWith("encoder") -> 100L * 1024 * 1024 // 实际 ~148 MB
-            lower.startsWith("decoder") -> 6L * 1024 * 1024 // 实际 ~11 MB
-            lower.startsWith("joiner") -> 256L * 1024 // 实际 ~2.6 MB（int8 / fp32 两版）
+            // 最小是小模型 encoder 69 MB；取 50 MB 挡住半截，又不会误杀
+            lower.startsWith("encoder") -> 50L * 1024 * 1024
+            // 最小 5.1 MB（中文）；取 3 MB
+            lower.startsWith("decoder") -> 3L * 1024 * 1024
+            // joiner 各模型 4.1~10.7 MB，256 KB 已有足够余量
+            lower.startsWith("joiner") -> 256L * 1024
+            // bpe.model 只有 258~307 KB，**不能**落到 256 KB 的通用下限：
+            // 中文那个 263,956 B 与 256 KB 只差 1.8 KB，稍一变动就被误杀
+            lower.endsWith(".model") -> 64L * 1024
             else -> 256L * 1024
         }
     }

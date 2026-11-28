@@ -4089,6 +4089,11 @@ class MainActivity : AppCompatActivity() {
             }
         } catch (_: Exception) {
         }
+        // 3.1.4：沉浸时保持屏幕常亮（B站「厍子Sama」）。
+        //
+        // 用 FLAG_KEEP_SCREEN_ON 而不是 WakeLock：前者只在本窗口可见时生效、
+        // 退出页面/切后台自动失效，不需要权限，也不会因为忘记释放而漏电。
+        applyKeepScreenOn(true)
         // 切换为多行沉浸歌词
         txtNowLyric.visibility = View.GONE
         txtImmersiveLyric.visibility = View.VISIBLE
@@ -4108,6 +4113,8 @@ class MainActivity : AppCompatActivity() {
             v.animate().alpha(1f).setDuration(200).start()
         }
         imgCd.animate().scaleX(1f).scaleY(1f).setDuration(250).setInterpolator(softBounce).start()
+        // 3.1.4：退出沉浸即恢复系统熄屏策略
+        applyKeepScreenOn(false)
         try {
             androidx.core.view.WindowCompat.getInsetsController(window, viewPlayer)
                 ?.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
@@ -4117,6 +4124,27 @@ class MainActivity : AppCompatActivity() {
         txtNowLyric.visibility = View.VISIBLE
         bottomNav.visibility = View.VISIBLE
         bottomNav.animate().alpha(1f).setDuration(200).start()
+    }
+
+    /**
+     * 沉浸时是否保持屏幕常亮（3.1.4，B站「厍子Sama」）。
+     *
+     * 用窗口 [android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON] 而不是 WakeLock：
+     * - 只需本窗口可见即生效，切后台/退出页面自动失效，**不需要权限**
+     * - 不需要成对释放，也不存在「忘记 release 导致一直亮屏耗电」的风险
+     *
+     * @param on true = 进入沉浸时按设置决定是否常亮；false = 无条件清除
+     */
+    private fun applyKeepScreenOn(on: Boolean) {
+        val keep = on && prefs.getBoolean(KEY_IMMERSION_KEEP_SCREEN_ON, true)
+        try {
+            if (keep) {
+                window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        } catch (_: Exception) {
+        }
     }
 
     /**
@@ -5394,6 +5422,28 @@ class MainActivity : AppCompatActivity() {
                     if (page == Page.PLAYER) scheduleImmersion()
                 }
             }
+        })
+
+        // 沉浸时屏幕常亮（3.1.4，B站「厍子Sama」）
+        //
+        // 放在「沉浸模式」正下方：它只在沉浸里生效，离远了会被当成全局设置。
+        // 勾选状态改变时若正在沉浸，立即生效，不用退出再进。
+        box.addView(android.widget.Switch(this).apply {
+            isChecked = prefs.getBoolean(KEY_IMMERSION_KEEP_SCREEN_ON, true)
+            text = getString(R.string.immersion_keep_screen_on)
+            textSize = 16f
+            setTextColor(getColor(R.color.text_primary))
+            setPadding(0, dp(10f), 0, 0)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean(KEY_IMMERSION_KEEP_SCREEN_ON, checked).apply()
+                if (playerImmersed) applyKeepScreenOn(true)
+            }
+        })
+        box.addView(android.widget.TextView(this).apply {
+            text = getString(R.string.immersion_keep_screen_on_hint)
+            textSize = 12f
+            setTextColor(getColor(R.color.text_hint))
+            setPadding(dp(2f), 0, 0, dp(6f))
         })
 
         // 播放页工具行自定义（3.0.7）
@@ -7589,7 +7639,7 @@ class MainActivity : AppCompatActivity() {
      *
      * 三项合一：切换语言、手动导入模型、删除当前语言的模型。
      * 删除也放这里而不是弹窗按钮上 —— 它是个「模型坏了才用」的自救入口，
-     * 摆在主弹窗上容易被误点，而重下的代价是 93~165 MB。
+     * 摆在主弹窗上容易被误点，而重下的代价是 79~165 MB（中文最小、日语最大）。
      */
     private fun showAsrModelMenu() {
         val cur = SpeechRecManager.currentSpec(this)
@@ -9342,6 +9392,8 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_IMMERSION_ENABLED = "immersion_enabled"
         /** 沉浸歌词显示几行（1 = 只看当前行，3 = 当前 + 上下各一，3.0.3）。 */
         private const val KEY_IMMERSION_LINES = "immersion_lines"
+        /** 沉浸时是否保持屏幕常亮（3.1.4，B站「厍子Sama」）。 */
+        private const val KEY_IMMERSION_KEEP_SCREEN_ON = "immersion_keep_screen_on"
         /** 是否在播放页显示「左右声道反转」按钮（3.0.3；3.0.7 起由工具行自定义接管，仅作迁移兼容）。 */
         private const val KEY_SHOW_CHANNEL_FLIP = "show_channel_flip"
         /** 播放页工具行配置：逗号分隔的 tool id，顺序即显示顺序（3.0.7）。 */

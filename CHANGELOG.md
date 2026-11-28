@@ -1,14 +1,22 @@
 # 拾音播放器更新日志
 
-## v3.1.4（2026-11-28）
+## v3.1.4（2026-11-29）
+
+**✨ 新增 · 沉浸时屏幕常亮（B站「厍子Sama」）**
+- 设置 → 播放页 → 「沉浸时屏幕常亮」（默认开）
+
+**✨ 新增 · 中文识别（B站「sinistar」）**
+- 识别语言新增「中文」，约 79 MB
 
 **📦 修复 · 安装包 126 MB → 57 MB**
-- `release` 加 `abiFilters 'arm64-v8a', 'armeabi-v7a'`，去掉手机用不到的 x86 / x86_64（共 69 MB）
-- 实测 126 MB → 56.8 MB
-- `debug` 不限制 ABI（云端 ui-test 用 x86_64 模拟器）
+- `release` 只保留 `arm64-v8a`、`armeabi-v7a`
 
 **🔀 修复 · 歌单网格不能拖动排序（B站「加_减法」）**
-- 补上漏掉的 `playlistsPageAdapter.onStartDrag`（音乐库页有，歌单页没有）
+- 补上漏掉的 `playlistsPageAdapter.onStartDrag`
+
+**🔧 修复 · 韩语/中文模型下载后仍显示「未就绪」**
+- `AsrModelRules.minBytesFor` 下限改为按最小模型定（encoder 50 MB / decoder 3 MB）
+- `bpe.model` 单独给 64 KB 下限
 
 ---
 

@@ -49,6 +49,38 @@ class AsrModelSpecsTest {
         assertTrue(ko.files.any { it.role == "bpe" })
     }
 
+    /**
+     * 中文模型（3.1.4）。
+     *
+     * 两个易错点都在这里钉住：
+     * 1. **用 bpe 切分**（multi-zh-hans 词表大），不是 cjkchar —— 写错会识别出乱码；
+     * 2. **joiner 的 fp32 必须排在 int8 前面**：镜像上那个 int8 只有 1074 字节，
+     *    是坏文件（实测拉下来是空内容）。顺序反过来会一直在下载失败。
+     */
+    @Test
+    fun `中文用 bpe 切分且 joiner 优先 fp32`() {
+        val zh = AsrModelSpecs.ZH
+        assertEquals("zh", zh.id)
+        assertEquals("bpe", zh.modelingUnit)
+        assertTrue(zh.needsBpeModel)
+        assertTrue("必须带 bpe.model", zh.files.any { it.role == "bpe" })
+        val joiner = zh.files.first { it.role == "joiner" }.candidates
+        assertTrue(
+            "fp32 必须排在 int8 前（int8 那个在镜像上是 1074 字节的坏文件），实际：$joiner",
+            joiner.first().endsWith(".onnx") && !joiner.first().contains("int8")
+        )
+    }
+
+    @Test
+    fun `三种语言都能按 id 取到`() {
+        for (id in listOf("ja", "zh", "ko")) {
+            assertEquals(id, AsrModelSpecs.byId(id).id)
+        }
+        assertEquals(3, AsrModelSpecs.ALL.size)
+        // id 必须唯一，否则目录会撞（三个模型的主文件名高度重合）
+        assertEquals(3, AsrModelSpecs.ALL.map { it.id }.toSet().size)
+    }
+
     @Test
     fun `两个模型的主文件名相同所以必须靠目录隔离`() {
         val jaEnc = AsrModelSpecs.JA.files.first { it.role == "encoder" }.candidates

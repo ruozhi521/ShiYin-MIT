@@ -46,10 +46,49 @@ class AsrModelRulesTest {
         assertTrue(AsrModelRules.isUsable(decoderName, 11_000_000, null))
     }
 
+    /**
+     * 小模型不能被自己的下限误杀（3.1.4）。
+     *
+     * 回归目标：下限原先是照**日语**模型定的（encoder 100 MB / decoder 6 MB），
+     * 加进来更小的模型后，下载明明成功却被判「未就绪」，界面一直显示未下载、重下也没用。
+     * 下面这些数字全部是 Range 请求实测的真实大小。
+     */
+    @Test
+    fun `中文模型（最小）不会被下限误杀`() {
+        val zhEncoder = "encoder-epoch-20-avg-1.int8.onnx"   // 实测 69.0 MB
+        val zhDecoder = "decoder-epoch-20-avg-1.onnx"        // 实测 5.1 MB
+        val zhJoiner = "joiner-epoch-20-avg-1.onnx"          // 实测 4.1 MB
+        assertTrue(AsrModelRules.isUsable(zhEncoder, 69_037_476, null))
+        assertTrue(AsrModelRules.isUsable(zhDecoder, 5_165_142, null))
+        assertTrue(AsrModelRules.isUsable(zhJoiner, 4_104_454, null))
+    }
+
+    @Test
+    fun `韩语模型不会被下限误杀`() {
+        val koEncoder = "encoder-epoch-99-avg-1.int8.onnx"   // 实测 70.7 MB
+        val koDecoder = "decoder-epoch-99-avg-1.onnx"        // 实测 11.3 MB
+        val koJoiner = "joiner-epoch-99-avg-1.onnx"          // 实测 10.3 MB
+        assertTrue(AsrModelRules.isUsable(koEncoder, 70_784_728, null))
+        assertTrue(AsrModelRules.isUsable(koDecoder, 11_309_084, null))
+        assertTrue(AsrModelRules.isUsable(koJoiner, 10_260_467, null))
+    }
+
+    /**
+     * bpe.model 有单独下限（3.1.4）。
+     *
+     * 它的真实大小只有 258~307 KB，**不能**落到 256 KB 的通用下限上 ——
+     * 中文那个是 263,956 B，与 256 KB 只差 1.8 KB，稍一变动就会被误杀。
+     */
+    @Test
+    fun `bpe 模型按自己的下限判定`() {
+        assertTrue(AsrModelRules.isUsable("bpe.model", 263_956, null))  // 中文，实测
+        assertTrue(AsrModelRules.isUsable("bpe.model", 314_212, null))  // 韩语，实测
+        assertFalse(AsrModelRules.isUsable("bpe.model", 1024, null))    // 被截断的
+    }
+
     @Test
     fun `无记录时半截的 onnx 仍被拒`() {
-        // 下到一半就断流的 encoder（真实约 148 MB）：老用户目录里正是这种，
-        // 统一 256 KB 的通用下限拦不住它 —— 必须按角色分档。
+        // 下到一半就断流的 encoder：老用户目录里正是这种，必须拦住
         assertFalse(AsrModelRules.isUsable(encoder, 30_000_000, null))
         assertFalse(AsrModelRules.isUsable(decoderName, 2_000_000, null))
         assertFalse(AsrModelRules.isUsable(encoder, 1024, null))
