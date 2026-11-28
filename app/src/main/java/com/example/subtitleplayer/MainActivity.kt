@@ -1266,6 +1266,12 @@ class MainActivity : AppCompatActivity() {
         recyclerPlaylistsPage.adapter = playlistsPageAdapter
         // 3.0.6：歌单页也支持拖动排序（粉丝反馈「歌单页面也加一个拖动排序」）。
         // 与音乐库页同一套手势约定：从≡把手起手，长按仍归菜单。
+        //
+        // ⚠️ 3.1.4 修：这一行原先漏了 —— 把手能显示、但按下去对不上任何回调，
+        // 而本 helper 又设了 isLongPressDragEnabled=false（长按留给菜单），
+        // 于是歌单页**两个拖拽入口都不通**，表现为「完全拖不动」。
+        // 音乐库页（gridAdapter）有对应接线，所以那边正常 —— 正是粉丝描述的差异。
+        playlistsPageAdapter.onStartDrag = { holder -> pageGridTouchHelper.startDrag(holder) }
         pageGridTouchHelper.attachToRecyclerView(recyclerPlaylistsPage)
         // 3.0.2.1：列数 / 间距 / 封面高度由 applyPlaylistGridDensity() 统一管
         applyPlaylistGridDensity()
