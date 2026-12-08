@@ -504,6 +504,10 @@ object SpeechRecManager {
                 onDone(false, "识别模型未就绪", null, null)
                 return@Thread
             }
+            // 3.1.5：阶段标记必须**同步落盘**（见 [AsrStage]）。
+            // 粉丝「点生成歌词点确定就闪退」崩在 native 层，Java 的
+            // UncaughtExceptionHandler 收不到任何东西；只能靠「崩前写到哪一步」反推。
+            AsrStage.mark(context, AsrStage.Steps.BEGIN, audioUri.lastPathSegment)
             try {
                 // 3.0.1 耗时日志：粉丝反馈「识别/翻译慢」时手上一个数字都没有，
                 // 分不清慢与卡死。t0 从这里起算；windowCount 用于「每 5 窗记一条」——
@@ -513,6 +517,7 @@ object SpeechRecManager {
                 PlaybackLog.log("asr start uri=$audioUri script=${scriptText?.length ?: 0}chars")
                 // lrc 目标在识别开始前建好：每窗写入，边识别边落盘（取消也保留已识别部分）。
                 // SAF 写失败时自动切换应用内兜底，绝不静默丢歌词
+                AsrStage.mark(context, AsrStage.Steps.TARGET, audioUri.lastPathSegment)
                 var target = createLrcTarget(context, audioUri, treeUris)
                 if (!writeLrc(context, target, "")) {
                     PlaybackLog.log("asr SAF target unusable -> fallback internal")
@@ -537,6 +542,8 @@ object SpeechRecManager {
                     wantDenoise = prefs(context).getBoolean(KEY_ASR_DENOISE, false)
                 )
                 val lines = try {
+                    // 3.1.5：构造 recognizer 是 native 崩溃最高发的一步（模型半截 / 机型不兼容）
+                    AsrStage.mark(context, AsrStage.Steps.RECOGNIZER, audioUri.lastPathSegment)
                     recognizeStreaming(
                         queue, currentSpec(context), modelDir(context),
                         scriptText?.let { writeHotwords(context, it) },
@@ -560,6 +567,8 @@ object SpeechRecManager {
                         },
                         isCancelled
                     ) { errMsg ->
+                        // 识别器内部报错退出（解码失败等）：也算正常收尾，清掉阶段标记
+                        AsrStage.clear(context)
                         onDone(false, errMsg, null, null)
                     }
                 } finally {
@@ -569,9 +578,11 @@ object SpeechRecManager {
                 }
                 if (lines == null) {
                     PlaybackLog.log("asr aborted after ${System.currentTimeMillis() - t0}ms")
+                    AsrStage.clear(context)
                     return@Thread
                 }
                 // 收尾：最终内容确认写入（失败切兜底重写）
+                AsrStage.mark(context, AsrStage.Steps.WRITING, audioUri.lastPathSegment)
                 if (!writeLrc(context, target, buildLrc(lines))) {
                     target = internalLrcTarget(context, audioUri)
                     writeLrc(context, target, buildLrc(lines))
@@ -587,9 +598,31 @@ object SpeechRecManager {
                         "$windowCount windows)"
                 )
                 onDone(true, null, where, lines)
-            } catch (e: Exception) {
+                AsrStage.clear(context)
+            } catch (e: Throwable) {
+                // ⚠️ 这里必须是 Throwable 而不是 Exception（3.1.5）。
+                //
+                // sherpa-onnx 加载失败时常抛的是 **Error**（`UnsatisfiedLinkError` /
+                // `NoClassDefFoundError` / `ExceptionInInitializerError`），
+                // `catch (Exception)` 根本接不住 —— 于是它继续往上冒，
+                // 直接打死进程，用户看到的就是「闪退」且没有任何提示。
+                // 粉丝「模型下好了，一点生成歌词点确定就闪退」很可能就属于这一类。
                 PlaybackLog.log("asr THREW: ${e.javaClass.simpleName}: ${e.message}")
-                onDone(false, "${e.javaClass.simpleName}: ${e.message}", null, null)
+                AsrStage.clear(context)
+                if (e is Error) {
+                    // 这类错误几乎都说明「模型文件坏了 / 这台机器跑不了」，
+                    // 文案要能直接指向解决办法，而不是抛一串英文类名给用户看。
+                    onDone(
+                        false,
+                        "识别引擎加载失败（${e.javaClass.simpleName}）。\n" +
+                            "请在设置 → 歌词 → 识别模型里删掉当前模型重新下载一次；" +
+                            "若仍然闪退，请把「导出运行日志」的内容发给作者。",
+                        null,
+                        null
+                    )
+                } else {
+                    onDone(false, "${e.javaClass.simpleName}: ${e.message}", null, null)
+                }
             }
         }.start()
     }

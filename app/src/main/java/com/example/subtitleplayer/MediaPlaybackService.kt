@@ -77,6 +77,16 @@ class MediaPlaybackService : Service() {
         const val KEY_MIX_AUDIO = "mix_audio"
         const val KEY_PLAY_MODE = "play_mode"
         const val KEY_LYRICON = "lyricon_enabled"
+        /**
+         * 下发到 MediaSession 的歌词字段 key（3.1.5）。
+         *
+         * ⚠️ 框架的 `android.media.MediaMetadata` **没有** `METADATA_KEY_LYRICS` 常量
+         * （那是 androidx `MediaMetadataCompat` 才有的），直接写常量名编译不过。
+         * 这里用它的标准字符串值 —— 第三方模块基本都是
+         * `MediaMetadataCompat.fromMediaMetadata(...).getString(METADATA_KEY_LYRICS)`，
+         * 取到的就是同一个 key。
+         */
+        const val KEY_METADATA_LYRICS = "android.media.metadata.LYRICS"
         // 3.1.2：模式常量统一由 [PlayModeRules] 定义，这里只做转发。
         // 此前这里自己定义一份、界面再写一份 `% 4`，加第五种模式时漏改
         // 就会「新模式永远切不到」且不报错 —— 两份定义是这类漏改的温床。
@@ -236,6 +246,33 @@ class MediaPlaybackService : Service() {
     private val lyriconBridge by lazy { LyriconBridge(this) }
     private var notificationArtwork: android.graphics.Bitmap? = null
 
+    /**
+     * 给 MediaSession 的封面（3.1.5）。
+     *
+     * ## 为什么要和通知的封面分开
+     *
+     * 通知只需要 96px 的小图；而**第三方媒体岛/状态栏歌词模块要靠这张图取色**
+     * （粉丝「月宫ルナ」附的模块日志：`媒体岛光效颜色未准备: reason=no_native_cover_palette`）。
+     * 96px 的图虽然也能取色，但模糊边缘多、主色偏移大，动效会脏。
+     *
+     * ## 为什么不直接给 512
+     *
+     * MediaMetadata 走 Binder 事务，整次约 1 MB 上限，超了抛
+     * `TransactionTooLargeException` —— 崩在 system_server 调用里，日志极难定位。
+     * 320×320×4 ≈ 410 KB，加上歌词文本（上限 24k 字符）仍在预算内。
+     */
+    private var sessionArtwork: android.graphics.Bitmap? = null
+
+    /** [sessionArtwork] 对应的歌曲 uri，用于丢弃「换歌后迟到的旧回调」。 */
+    private var sessionArtworkSongUri: String? = null
+
+    /** 歌词文本缓存（LRC）。只在歌词/译文变化后重算，避免每次 seek 都拼一遍。 */
+    private var lyricCacheText: String? = null
+
+    /** 歌词需要重算。由 [invalidateSessionLyric] 置位，[updateMediaSession] 消费。 */
+    private var sessionLyricDirty = true
+
+
     private val progressRunnable = object : Runnable {
         override fun run() {
             if (isPrepared) {
@@ -243,7 +280,7 @@ class MediaPlaybackService : Service() {
                 // 必须报目标值，否则刚点高的歌词行会被这次轮询弹回去
                 val pos = reportedPosition()
                 listener?.onProgress(pos, durationMs, lyricIndexAt(pos))
-                desktopLyrics?.updateText(lyricTextAt(pos))
+                desktopLyrics?.updateLyrics(lyricLines, lyricTrans, pos)
                 tick++
                 if (tick % 4 == 0) lyriconBridge.syncPosition(pos)
                 if (tick % 30 == 0) savePosition()
@@ -1358,6 +1395,8 @@ class MediaPlaybackService : Service() {
         // 这里只叠加「应用内追加偏移」（按歌曲记忆，重启保留）
         val off = try { LyricOffset.load(this, song.uri.toString()) } catch (e: Exception) { 0 }
         if (off != 0) lyricLines = LyricOffset.applyToLines(lyricLines, off)
+        // 3.1.5：歌词换了 → 下发给 MediaSession 的 LRC 也要重算
+        invalidateSessionLyric()
     }
 
     /** 仅解析歌词三来源（外部 lrc/vtt / 应用内识别兜底 / 内嵌），不做偏移。 */
@@ -1371,54 +1410,79 @@ class MediaPlaybackService : Service() {
         } catch (e: Exception) {
             emptyMap()
         }
-        // 1. 外部 .lrc / .vtt 文件优先
-        val ref = LibraryScanner.findLyric(song, lyricMap)
-        if (ref != null) {
-            try {
-                val bytes =
-                    contentResolver.openInputStream(ref.uri)?.use { it.readBytes() }
-                // 外置读取失败（null/空）也继续走内嵌兜底，不能直接 return
-                if (bytes != null && bytes.isNotEmpty()) {
-                    val parsed = SubtitleParser.parse(decodeText(bytes))
-                    if (parsed.isNotEmpty()) {
-                        lyricLines = parsed
-                        lyricName = ref.displayName
-                        return
-                    }
-                }
-            } catch (e: Exception) {
-                // 外部歌词读取失败则尝试内嵌
+        // 3.1.5：按用户选的优先级依次尝试（设置 → 歌词 → 「内嵌歌词优先」）。
+        //
+        // 粉丝「月宫ルナ」：「外置歌词优先级大于内嵌歌词，我觉得这算是一个小瑕疵」。
+        // 两种顺序各有道理（外置是用户自己校准/导出的，内嵌是跟这个音频配套的），
+        // 所以做成开关，默认仍是外置优先 —— 老用户观感不变。
+        val order = LyricSourceRules.order(
+            getSharedPreferences("player", Context.MODE_PRIVATE)
+                .getBoolean(LyricSourceRules.KEY_EMBEDDED_FIRST, false)
+        )
+        for (source in order) {
+            val loaded = when (source) {
+                LyricSourceRules.Source.EXTERNAL -> loadExternalLyric(song)
+                LyricSourceRules.Source.ASR -> loadAsrLyric(song)
+                LyricSourceRules.Source.EMBEDDED -> loadEmbeddedLyric(song)
+            }
+            if (loaded != null) {
+                lyricLines = loaded.first
+                lyricName = loaded.second
+                return
             }
         }
-        // 1.5 应用内 asr_lrc（歌词识别的兜底保存位置，2.0）：
-        // 识别的歌如果没权限写回音乐文件夹，歌词保存在这里，同样参与显示与翻译
-        if (lyricLines.isEmpty()) {
-            try {
-                val stem = song.fileStem.ifBlank {
-                    song.uri.lastPathSegment?.substringAfterLast('/')
-                        ?.substringBeforeLast('.') ?: ""
-                }
-                if (stem.isNotBlank()) {
-                    val f = java.io.File(filesDir, "asr_lrc/$stem.lrc")
-                    if (f.exists()) {
-                        val parsed = SubtitleParser.parse(decodeText(f.readBytes()))
-                        if (parsed.isNotEmpty()) {
-                            lyricLines = parsed
-                            lyricName = "识别歌词"
-                            return
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                // 识别歌词读取失败则尝试内嵌
+    }
+
+    /**
+     * 来源一：外置 `.lrc` / `.vtt`（与播放同一匹配规则）。
+     *
+     * 读失败（文件被删/无权限/空）返回 null，交给下一个来源 ——
+     * 不能因为一个坏文件就整首歌没歌词。
+     */
+    private fun loadExternalLyric(song: Song): Pair<List<SubtitleLine>, String>? {
+        val ref = LibraryScanner.findLyric(song, lyricMap) ?: return null
+        return try {
+            val bytes = contentResolver.openInputStream(ref.uri)?.use { it.readBytes() }
+            if (bytes == null || bytes.isEmpty()) return null
+            val parsed = SubtitleParser.parse(decodeText(bytes))
+            if (parsed.isEmpty()) null else parsed to ref.displayName
+        } catch (e: Exception) {
+            // 外部歌词读取失败则交给下一个来源
+            null
+        }
+    }
+
+    /**
+     * 来源二：应用内 asr_lrc（歌词识别的兜底保存位置，2.0）。
+     *
+     * 识别的歌如果没权限写回音乐文件夹，歌词保存在这里，同样参与显示与翻译。
+     */
+    private fun loadAsrLyric(song: Song): Pair<List<SubtitleLine>, String>? {
+        return try {
+            val stem = song.fileStem.ifBlank {
+                song.uri.lastPathSegment?.substringAfterLast('/')
+                    ?.substringBeforeLast('.') ?: ""
             }
+            if (stem.isBlank()) return null
+            val f = java.io.File(filesDir, "asr_lrc/$stem.lrc")
+            if (!f.exists()) return null
+            val parsed = SubtitleParser.parse(decodeText(f.readBytes()))
+            if (parsed.isEmpty()) null else parsed to "识别歌词"
+        } catch (e: Exception) {
+            // 识别歌词读取失败则交给下一个来源
+            null
         }
-        // 2. 内嵌歌词兜底（USLT / SYLT）
-        val embedded = Id3LyricsParser.parse(this, song.uri)
-        if (embedded != null && embedded.isNotEmpty()) {
-            lyricLines = embedded
-            lyricName = "内嵌歌词"
+    }
+
+    /** 来源三：内嵌歌词（USLT / SYLT，含 3.1.5 新增的 v2.2 与 LRC-in-USLT）。 */
+    private fun loadEmbeddedLyric(song: Song): Pair<List<SubtitleLine>, String>? {
+        val embedded = try {
+            Id3LyricsParser.parse(this, song.uri)
+        } catch (e: Exception) {
+            null
         }
+        if (embedded == null || embedded.isEmpty()) return null
+        return embedded to LyricSourceRules.EMBEDDED_LABEL
     }
 
     private fun lyricIndexAt(pos: Int): Int {
@@ -1435,19 +1499,6 @@ class MediaPlaybackService : Service() {
         return idx
     }
 
-    /** 当前进度对应的歌词文本（桌面歌词用）；有译文时显示 原文+译文 双行。 */
-    private fun lyricTextAt(pos: Int): String {
-        val idx = lyricIndexAt(pos)
-        if (idx < 0) return ""
-        val text = lyricLines[idx].text
-        val trans = lyricTrans[idx]
-        return if (trans != null && trans.isNotEmpty() && trans != text) {
-            "$text\n$trans"
-        } else {
-            text
-        }
-    }
-
     private fun currentTranslationProvider(): String =
         getSharedPreferences("player", Context.MODE_PRIVATE)
             .getString("trans_provider", TranslationProvider.OPENAI.id)
@@ -1462,7 +1513,10 @@ class MediaPlaybackService : Service() {
         } catch (e: Exception) {
             emptyMap()
         }
-        desktopLyrics?.updateText(lyricTextAt(reportedPosition()))
+        // 3.1.5：译文变了 → 下发的 LRC 也要带上译文
+        invalidateSessionLyric()
+        desktopLyrics?.updateLyrics(lyricLines, lyricTrans, reportedPosition())
+        updateMediaSession(isPlaying())
     }
 
     /**
@@ -1475,7 +1529,8 @@ class MediaPlaybackService : Service() {
         loadLyric(song)
         listener?.onSongChanged(song, lyricLines, lyricName)
         lyriconBridge.syncSong(song, lyricLines, lyricTrans, durationMs)
-        desktopLyrics?.updateText(lyricTextAt(reportedPosition()))
+        desktopLyrics?.updateLyrics(lyricLines, lyricTrans, reportedPosition())
+        updateMediaSession(isPlaying()) // 3.1.5：下发的 LRC 跟着校准后的时间戳重算
     }
 
     /**
@@ -1492,7 +1547,8 @@ class MediaPlaybackService : Service() {
         loadLyric(song)
         listener?.onSongChanged(song, lyricLines, lyricName)
         lyriconBridge.syncSong(song, lyricLines, lyricTrans, durationMs)
-        desktopLyrics?.updateText(lyricTextAt(reportedPosition()))
+        desktopLyrics?.updateLyrics(lyricLines, lyricTrans, reportedPosition())
+        updateMediaSession(isPlaying()) // 3.1.5：歌词正文改了，下发的 LRC 也要换
     }
 
     // ---------- 桌面歌词 ----------
@@ -1524,7 +1580,7 @@ class MediaPlaybackService : Service() {
             }
             val overlay = desktopLyrics ?: DesktopLyricsOverlay(this).also { desktopLyrics = it }
             overlay.show()
-            overlay.updateText(lyricTextAt(reportedPosition()))
+            overlay.updateLyrics(lyricLines, lyricTrans, reportedPosition())
             sp.edit().putBoolean(KEY_DESKTOP_ON, true).apply()
         } else {
             desktopLyrics?.hide()
@@ -1743,18 +1799,65 @@ class MediaPlaybackService : Service() {
             .putString(MediaMetadata.METADATA_KEY_ARTIST, song?.artist ?: song?.folder ?: "")
             // 通知栏/锁屏进度条读这个字段，漏了会一直显示 00:00/00:00
             .putLong(MediaMetadata.METADATA_KEY_DURATION, durationMs.toLong())
+        // 3.1.5：封面位图（粉丝「月宫ルナ」反馈的状态栏歌词不取色）。
+        //
+        // 第三方媒体岛/状态栏模块取色靠的就是会话里的 artwork —— 以前这里一个位图都没放，
+        // 模块日志因此是 `媒体岛光效颜色未准备: reason=no_native_cover_palette`。
+        // 三个 key 都填：不同模块读的字段不一样（ART 更通用，ALBUM_ART 有些读相册逻辑的会优先取）。
+        sessionArtwork?.let { bmp ->
+            if (!bmp.isRecycled) {
+                mb.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, bmp)
+                mb.putBitmap(MediaMetadata.METADATA_KEY_ART, bmp)
+            }
+        }
+        // 3.1.5：整首歌词（同一条反馈的「状态栏歌词不滚动，始终停留在第一句」）。
+        //
+        // 以前完全没下发歌词，模块只能从 title/别的渠道猜，自然只能显示一句。
+        // 这里给带时间戳的 LRC，模块才能算出「现在第几行」去滚动、高亮。
+        //
+        // 只在歌词/译文真的变了才重算（[invalidateSessionLyric] 置位）：
+        // 本方法在每次 seek 时都会被调用，每次重拼一遍整份歌词是白费。
+        if (sessionLyricDirty) {
+            lyricCacheText = SessionLyricsRules.buildLrc(lyricLines, lyricTrans)
+            sessionLyricDirty = false
+        }
+        lyricCacheText?.let { mb.putString(KEY_METADATA_LYRICS, it) }
         mediaSession?.setMetadata(mb.build())
     }
 
-    /** 异步加载封面，用于媒体通知与 MediaSession artwork。 */
+    /** 歌词或译文变了 → 下次更新会话时重算 LRC（[updateMediaSession] 里消费）。 */
+    private fun invalidateSessionLyric() {
+        sessionLyricDirty = true
+    }
+
+    /**
+     * 异步加载封面：通知用 96px 的小图，会话用 320px 的取色图（3.1.5）。
+     *
+     * 两件事分开做，是因为它们的诉求不同：通知只要在状态栏里认得出来；
+     * 会话的图要给模块取主色，太小会偏色。
+     */
     private fun loadNotificationArtwork(song: Song?) {
         if (song == null) {
             notificationArtwork = null
+            sessionArtwork = null
+            sessionArtworkSongUri = null
             return
         }
         CoverLoader.load(this, song.uri, 96, folder = song.folder, songSize = song.size) { bmp ->
             notificationArtwork = bmp
             showForeground()
+            updateMediaSession(isPlaying())
+        }
+        // 会话封面：换歌时先清掉旧的，避免新歌配上上一首的颜色
+        val uriKey = song.uri.toString()
+        if (sessionArtworkSongUri != uriKey) {
+            sessionArtwork = null
+            sessionArtworkSongUri = uriKey
+        }
+        CoverLoader.load(this, song.uri, 320, folder = song.folder, songSize = song.size) { bmp ->
+            // 回调是异步的：期间可能已经切歌，迟到的旧图不能盖上去
+            if (currentSong()?.uri?.toString() != uriKey) return@load
+            sessionArtwork = bmp
             updateMediaSession(isPlaying())
         }
     }

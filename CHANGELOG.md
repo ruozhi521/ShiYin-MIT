@@ -1,5 +1,79 @@
 # 拾音播放器更新日志
 
+## v3.1.5（2026-12-08）
+
+**✨ 新增 · 桌面浮动歌词（上下句 + 当前句聚焦，B站「邪恶西瓜猫」）**
+- 桌面歌词从「只显示当前一句」扩成「上一句 / 当前句 / 下一句」
+- 当前句：正常字号 + **加粗**；上下句：0.78 倍字号 + 60% 透明度，拉开层次
+- 设置 → 桌面歌词 → 「显示上下句（浮动歌词）」，默认开；关掉退回 3.1.4 的单句样式
+- 前奏期提前亮出第一句，避免小窗内容在开唱瞬间突变；静态歌词按顺序展示
+
+**✨ 新增 · 歌词来源优先级开关（B站「月宫ルナ」）**
+- 设置 → 歌词 → 「内嵌歌词优先」
+- 默认关 = 外置 `.lrc/.vtt` 优先（老行为不变）；开 = 内核歌词先于同目录 `.lrc`
+- 勾选后立即生效，不用切歌
+
+**🔧 修复 · GLM 系接口一直 400（B站「今天也是五更琉璃鸭」）**
+- 反馈原话：「用的 GLM 的 API 怎么一直弹 400 报错啊……我换了好多个 GLM 的模型都不中」
+- **不是风控**，是请求体里无条件塞了 `.put("thinking", {"type":"disabled"})` —— 这是 DeepSeek 专有字段
+  - 智谱 GLM-4 / GLM-4-Flash / GLM-4-Air 收到不认识的顶层字段直接回 400
+  - 他「换了好多个模型都不中」，正是因为换到的全是不支持这个字段的老模型
+- 新增 `ProviderRules`：先按 Base URL 域名判厂商（大于模型名权重），再按模型名前缀兜底
+  - DeepSeek 全系 → 发
+  - 智谱 → 仅 GLM-4.5 及以后发（`isZhipuThinkingCapable`）
+  - 通义 / Kimi / OpenRouter / SiliconFlow / 本地推理 → 一律不发（网关有参数白名单）
+  - 判不出 → 不发。宁可多花一点推理费，也不能让用户看到 400
+
+**🔧 修复 · 状态栏/超级岛歌词不滚动、封面不取色（B站「月宫ルナ」附模块日志）**
+- 模块日志两条：`媒体岛光效颜色未准备: reason=no_native_cover_palette`、`歌词结构未注入`
+- 根因在拾音侧：`updateMediaSession()` 只放了 title / artist / duration，**封面和歌词两样都没下发**
+- 现在补上：
+  - 320px 封面位图，同时写入 `METADATA_KEY_ALBUM_ART` 与 `METADATA_KEY_ART`（不同模块读的字段不同）
+  - `METADATA_KEY_LYRICS`（`android.media.metadata.LYRICS`）下发**带时间戳的 LRC**，模块才能算出当前第几行
+  - 歌词上限 24000 字符并截断 —— MediaMetadata 走 Binder 有约 1 MB 事务上限，超了会抛 `TransactionTooLargeException`（崩在 system_server，极难定位）
+  - 封面换歌时丢弃迟到回调，避免新歌配上上一首的颜色
+
+**🔧 修复 · 内嵌歌词读不全 / 时间戳被当歌词内容（B站「月宫ルナ」）**
+三处独立 bug，都会让内嵌歌词「有几句、但缺一截」或「显示了却不能滚动」：
+
+1. **ID3v2.2 整份标签被丢弃** —— `parseStream` 只认 v2.3/v2.4。v2.2 的帧头是 `id(3)+size(3)`（v2.3 是 `id(4)+size(4)+flags(2)`），歌词帧还叫 `ULT`/`SLT` 而非 `USLT`/`SYLT`。同文件的 `extractPicture` 早就支持 v2.2 的 `PIC`，只有歌词这条路漏了
+2. **一个坏帧吞掉后面全部** —— 旧实现在帧大小越界时直接 `break`，于是「前面几句有、后面全没」。现在改为向后重同步找下一个合法帧头（上限 256 次）
+3. **USLT 里的 LRC 被当纯文本** —— 很多文件把整份 LRC 塞进 USLT。以前照单全收 → 每行 `startMs = -1` → 判为静态歌词 → 永不滚动，且时间戳字符串残留在正文里。现在先 `SubtitleParser.hasTimestamp` 探测，是 LRC 就走时间戳解析
+- 顺带补上整标签的 `unsynchronisation`（header flags bit7）还原
+
+**🔧 修复 · 坏帧长度导致的整数溢出崩溃（新发现，比「读不出」更严重）**
+- 坏帧的长度字段常是垃圾值（`0x7FFFFFFF` 这类）。旧检查写的是 `dataStart + frameSize > bodyLen` —— **加法溢出成负数**，越界判断失效，下一行 `ByteArray(frameSize)` 直接尝试分配 2 GB → OOM
+- 改为减法比较 `frameSize > bodyLen - dataStart`
+- 这是写单测时才暴露的：构造坏帧用例直接 OOM，说明线上遇到这种文件就会崩
+
+**🔧 修复 · 生成歌词闪退后没有任何线索（B站「月十焰火」）**
+- 反馈原话：「模型下好了，一点生成歌词点确定就闪退 app，闪退后本地文件夹下生成一个 1b 的 txt 同名字文本」
+- **「1 字节的 txt」** 是破案关键：那是 `createLrcTarget` 建完文件后写入的那个空格（正好 1 字节）。也就是说**文件已建、识别还没开始就崩了** —— 崩在 native 层
+- 而 `CrashCatcher` 依赖 Java 的 `UncaughtExceptionHandler`，对 native 崩溃 / `Error` 一个字都收不到
+- 三处改进：
+  1. 新增 `AsrStage`：把「现在到哪一步」用 `commit()` **同步落盘**（`BEGIN / TARGET / RECOGNIZER / DECODING / WRITING`），正常走完就清掉。下次启动若发现标记还在，弹窗告知崩在哪一步，并直接给出「导出运行日志」入口
+  2. `catch (e: Exception)` 放宽到 `catch (e: Throwable)` —— sherpa 加载失败常抛 `UnsatisfiedLinkError` / `ExceptionInInitializerError` 这类 **Error**，旧写法接不住，直接打死进程且没有任何提示
+  3. `Error` 分支给出可操作文案（删模型重下 + 导出日志），而不是把英文类名甩给用户
+
+**🔧 修复 · 播放页切后台再回来，底部多出一层「悬浮」且与播放页图标撞位置（弱志实测）**
+- 现象截图：底部糊着一层播放页的「返回 / 词 / 收藏」，压在导航栏位置上
+- 根因不是玻璃效果，是**判定散在两处**：
+  - `showPage()` 里有一份 `hideNav = VIDEO || PLAYER || LYRICS`
+  - `exitImmersion()` 里**没有判定**，直接 `bottomNav.visibility = VISIBLE`
+- 于是「播放页 → 点一下屏幕退出沉浸」就把本该隐藏的导航放回来了；而导航是玻璃背景，会把下层播放页画进自己的背景里
+- 切后台更容易撞上：`enterImmersion()` 用 `animate().withEndAction { GONE }`，Activity 不可见时该回调不保证执行，导航停在「VISIBLE 但 alpha=0」
+- 修法：
+  - 新增 `BottomNavRules.shouldShow(page)` + `syncBottomNavVisibility()`，**判定只有一处**
+  - `exitImmersion` / `enterImmersion` 都改走它，去掉不可靠的 `withEndAction`
+  - 新增 `onResume` 回前台纠偏（只做纯内存状态对齐，不引入 IO）
+  - 新增 `forceGlassRecapture()`：回前台强制重抓玻璃快照，绕过「上一帧太贵就跳过」的自适应，避免旧图残留
+
+**📦 版本**
+- versionCode 49 → 50，versionName 3.1.5（可覆盖安装 3.1.4，数据保留）
+- 单测 519 项全绿（新增 51 项：ProviderRules 17 / SessionLyrics 13 / AsrStage 8 / BottomNav 5 / LyricSource 5 / DesktopLyricLayout 14，另有 Id3 新增 8 项）
+
+---
+
 ## v3.1.4（2026-11-29）
 
 **✨ 新增 · 沉浸时屏幕常亮（B站「厍子Sama」）**

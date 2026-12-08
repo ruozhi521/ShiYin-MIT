@@ -151,22 +151,30 @@ object LyricTranslator {
                 .put("model", config.model)
                 .put("temperature", 0.3)
                 .put("max_tokens", maxTokens)
-                // DeepSeek 等模型默认可能启用思维链；翻译任务不需要额外推理输出。
-                .put("thinking", JSONObject().put("type", "disabled"))
-                .put(
-                    "messages",
-                    JSONArray()
-                        .put(
-                            JSONObject()
-                                .put("role", "system")
-                                .put("content", SYSTEM_PROMPT)
-                        )
-                        .put(
-                            JSONObject()
-                                .put("role", "user")
-                                .put("content", "翻译以下歌词（每行格式为 行号|原文）：\n$userContent")
-                        )
-                )
+            // 3.1.5：`thinking` 是 DeepSeek 专有字段，**不能无条件发**。
+            //
+            // 之前这里是无条件 `.put("thinking", {"type":"disabled"})`，
+            // 而智谱 GLM-4 / GLM-4-Flash 这类模型收到不认识的顶层字段会直接回 400 ——
+            // 这正是粉丝「换了好多个 GLM 模型都不中，翻译一点后就卡住，老报 400」的根因
+            // （不是他猜的风控）。判定规则见 [ProviderRules]。
+            if (ProviderRules.shouldSendThinking(config.baseUrl, config.model)) {
+                // 只对确认认识的厂商发送：关掉思维链，省掉不必要的推理输出。
+                body.put("thinking", JSONObject().put("type", "disabled"))
+            }
+            body.put(
+                "messages",
+                JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("role", "system")
+                            .put("content", SYSTEM_PROMPT)
+                    )
+                    .put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put("content", "翻译以下歌词（每行格式为 行号|原文）：\n$userContent")
+                    )
+            )
 
             val conn = buildUrl(config.baseUrl).openConnection() as HttpURLConnection
             conn.requestMethod = "POST"

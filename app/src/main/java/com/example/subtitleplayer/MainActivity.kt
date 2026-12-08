@@ -875,6 +875,11 @@ class MainActivity : AppCompatActivity() {
             applyLibLayout()
         }
         val pendingCrash = CrashCatcher.takeCrashLog(this)
+        // 3.1.5：识别阶段的「崩前记录」（见 [AsrStage]）。
+        //
+        // native 层崩溃时 [CrashCatcher] 收不到任何东西，只能靠这个反推：
+        // 粉丝「点生成歌词点确定就闪退」正是这种情况。取走即清，只提示一次。
+        val pendingAsrCrash = AsrStage.takePendingCrash(this)
         // 在 Activity 创建前应用保存的深色模式（进程级设置，不调用会回系统默认导致深色失效）
         applyDarkMode(prefs.getBoolean(KEY_DARK, false))
         super.onCreate(savedInstanceState)
@@ -892,6 +897,29 @@ class MainActivity : AppCompatActivity() {
                     toast("已复制，发给作者即可")
                 }
                 .setNegativeButton("知道了", null)
+                .show()
+        } else if (pendingAsrCrash != null && AsrStage.shouldWarn(pendingAsrCrash.step)) {
+            // 3.1.5：识别中途崩溃过（Java 层抓不到堆栈的那种）。
+            //
+            // 只说不带误导：讲清「崩在哪一步」+「现在能做什么」，并把日志导出的入口
+            // 直接摆在弹窗里 —— 让用户多走一层菜单，他多半就不发了。
+            val whenText = try {
+                java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
+                    .format(java.util.Date(pendingAsrCrash.atMs))
+            } catch (e: Exception) {
+                ""
+            }
+            val songText = pendingAsrCrash.song?.let { "《$it》" } ?: ""
+            AccentDialogBuilder(this)
+                .setTitle("上次生成歌词时闪退了")
+                .setMessage(
+                    "上次在 $whenText$songText 生成歌词时，App 崩溃了。\n\n" +
+                        "崩溃位置：" + AsrStage.describe(pendingAsrCrash.step) + "\n\n" +
+                        "建议先试：设置 → 歌词 → 识别模型 → 删掉当前模型并重新下载。" +
+                        "如果仍然闪退，请点下面的「导出运行日志」把内容发给作者。"
+                )
+                .setPositiveButton("导出运行日志") { _, _ -> showPlaybackLogDialog() }
+                .setNegativeButton(R.string.close, null)
                 .show()
         }
 
@@ -1463,6 +1491,33 @@ class MainActivity : AppCompatActivity() {
             serviceConnection,
             Context.BIND_AUTO_CREATE
         )
+    }
+
+    /**
+     * 回到前台（3.1.5）。
+     *
+     * 弱志实测：「播放页切回桌面，过一会儿再切回来，会出现悬浮图标（本来不该有的），
+     * 且会与原本的播放页图标位置冲突」。
+     *
+     * 根因是底部导航的显隐判定散在两处（[showPage] 有、[exitImmersion] 没有），
+     * 且沉浸的淡出回调在后台不保证执行。虽然各处已经收口到
+     * [syncBottomNavVisibility]，这里再加一道**回前台纠偏**：
+     * 只要窗口重新可见，就按当前页面重新对一次状态。
+     *
+     * 为什么不在 onResume 里做更重的事情：这里跑在上一帧之后、首帧可见之前，
+     * 任何 IO 都会变成能看见的卡顿。所以只做「纯内存状态对齐」这一件事。
+     */
+    override fun onResume() {
+        super.onResume()
+        if (!::bottomNav.isInitialized) return
+        // 导航显隐 / 透明度对齐（防止沉浸期间被置成 VISIBLE+alpha=0 的残留）
+        syncBottomNavVisibility()
+        // 玻璃循环如果因为切后台或改设置停过，这里重新挂上；
+        // 不停掉的话 Choreographer 在后台不派发，回前台会自动续上。
+        if (glassDockEnabled() && floatDockEnabled()) {
+            forceGlassRecapture()
+            startGlassRefresh()
+        }
     }
 
     override fun onStop() {
@@ -2182,20 +2237,51 @@ class MainActivity : AppCompatActivity() {
         // 播放页落进了**两个分支都不走**的缝里，于是它保持上一页的状态：
         // 从音乐库点进播放页，底部导航还在（粉丝反馈「播放页有导航栏有点占地方」）。
         // 现在改成显式三档：全屏页隐藏、其它页显示，不留缝。
-        val hideNav = p == Page.VIDEO || p == Page.PLAYER || p == Page.LYRICS
-        if (hideNav) {
+        //
+        // ⚠️ 3.1.5：判定收进 [BottomNavRules]，因为 exitImmersion() 里另有一份
+        // 无条件 `VISIBLE` 的写法，绕过了这里 —— 导致「播放页退出沉浸后底栏又冒出来」。
+        syncBottomNavVisibility()
+        // 底部迷你条显隐（与 onSongChanged 共用同一个判定，避免两处副本走样）
+        updateMiniPlayerVisibility()
+    }
+
+    /**
+     * 按当前 [page] 同步底部导航的显隐（3.1.5，单一判定点）。
+     *
+     * ## 这个函数存在的唯一理由
+     *
+     * 修弱志实测的那个 bug：**播放页切后台再回来，底部多出一层「悬浮」，
+     * 里面糊着播放页自己的按钮**。
+     *
+     * 根因是判定写了两份：
+     * - [showPage] 里有一份（`hideNav = VIDEO || PLAYER || LYRICS`）
+     * - [exitImmersion] 里**没有判定**，直接 `bottomNav.visibility = VISIBLE`
+     *
+     * 「播放页 → 点一下屏幕/封面退出沉浸」这条路径就把本该隐藏的导航放回来了；
+     * 而导航是玻璃背景，会把下层播放页画进自己的背景里 —— 观感就是
+     * 「多了一层悬浮图标，还跟播放页的图标撞位置」。
+     *
+     * 现在所有「想改导航显隐」的地方都调这里，判定只有 [BottomNavRules] 一处。
+     */
+    private fun syncBottomNavVisibility() {
+        if (!::bottomNav.isInitialized) return
+        val want = BottomNavRules.shouldShow(page)
+        if (want) {
+            if (bottomNav.visibility != View.VISIBLE) {
+                bottomNav.visibility = View.VISIBLE
+                updateDockPadding()
+            }
+            // 透明度也要拉回来：沉浸时用 animate 把它降到 0 过，
+            // 只改 visibility 会得到一个「可见但全透明」的导航 ——
+            // 它仍然占位、仍然参与玻璃捕获，视觉上就是一条空带。
+            if (bottomNav.alpha < 1f) bottomNav.animate().alpha(1f).setDuration(160).start()
+        } else {
             if (bottomNav.visibility != View.GONE) {
                 bottomNav.visibility = View.GONE
                 // 3.1：导航隐藏后底部留白要收回（否则内容区白白空出一条）
                 updateDockPadding()
             }
-        } else if (bottomNav.visibility != View.VISIBLE) {
-            bottomNav.visibility = View.VISIBLE
-            bottomNav.alpha = 1f
-            updateDockPadding()
         }
-        // 底部迷你条显隐（与 onSongChanged 共用同一个判定，避免两处副本走样）
-        updateMiniPlayerVisibility()
     }
 
     /**
@@ -4099,9 +4185,15 @@ class MainActivity : AppCompatActivity() {
         txtImmersiveLyric.visibility = View.VISIBLE
         updateImmersiveLyric()
         // 隐藏底部导航（发现/音乐库）
-        bottomNav.animate().alpha(0f).setDuration(250).withEndAction {
-            if (playerImmersed) bottomNav.visibility = View.GONE
-        }
+        //
+        // ⚠️ 3.1.5：不再依赖 `animate().withEndAction { GONE }`。
+        //
+        // 那个回调在 Activity 不可见时（切后台、分屏、转屏）不保证执行 ——
+        // 于是导航会停在「VISIBLE 但 alpha=0」的状态，回前台再随便点一下就翻回可见，
+        // 这就是「切回桌面再回来，底部多出一层悬浮」的另一半原因。
+        // 现在淡出照旧（观感不变），但 GONE 由 [syncBottomNavVisibility] 保证执行。
+        bottomNav.animate().alpha(0f).setDuration(250).start()
+        syncBottomNavVisibility()
     }
 
     /** 退出沉浸：恢复全部控件与系统栏。 */
@@ -4122,8 +4214,13 @@ class MainActivity : AppCompatActivity() {
         }
         txtImmersiveLyric.visibility = View.GONE
         txtNowLyric.visibility = View.VISIBLE
-        bottomNav.visibility = View.VISIBLE
-        bottomNav.animate().alpha(1f).setDuration(200).start()
+        // ⚠️ 3.1.5：不能无条件 `bottomNav.visibility = VISIBLE`。
+        //
+        // 沉浸只发生在播放页，而播放页本来就不该有底部导航（见 [BottomNavRules]）。
+        // 原来这行会把导航强行放回来，且它是玻璃背景 —— 会把下层的播放页控件
+        // 糊进自己的背景里，看起来就是「多出一层悬浮图标、和播放页图标撞位置」。
+        // 现在交给统一判定：该显示才显示。
+        syncBottomNavVisibility()
     }
 
     /**
@@ -4794,6 +4891,7 @@ class MainActivity : AppCompatActivity() {
         tintAccentViews(view, android.content.res.ColorStateList.valueOf(ThemeManager.accent(this)))
         val chkAutoScan = view.findViewById<CheckBox>(R.id.chkAutoScan)
         val chkAutoTrans = view.findViewById<CheckBox>(R.id.chkAutoTrans)
+        val chkLyricEmbeddedFirst = view.findViewById<CheckBox>(R.id.chkLyricEmbeddedFirst)
         val chkTitleFromFilename = view.findViewById<CheckBox>(R.id.chkTitleFromFilename)
         val rgLyric = view.findViewById<RadioGroup>(R.id.rgLyricSize)
         val rgUi = view.findViewById<RadioGroup>(R.id.rgUiSize)
@@ -4801,6 +4899,16 @@ class MainActivity : AppCompatActivity() {
 
         chkAutoScan.isChecked = prefs.getBoolean(KEY_AUTO_SCAN, false)
         chkAutoTrans.isChecked = prefs.getBoolean(KEY_AUTO_TRANS, false)
+        // 3.1.5：内嵌歌词优先（默认关 = 外置优先，老行为不变）
+        chkLyricEmbeddedFirst.isChecked =
+            prefs.getBoolean(LyricSourceRules.KEY_EMBEDDED_FIRST, false)
+        chkLyricEmbeddedFirst.setOnCheckedChangeListener { _, checked ->
+            prefs.edit().putBoolean(LyricSourceRules.KEY_EMBEDDED_FIRST, checked).apply()
+            // 立即生效：重载当前歌的歌词并按新优先级重选来源。
+            // 不要求用户「改完设置再切一首歌才看到效果」—— 歌词来源是最容易
+            // 让人以为「设置没生效」的地方（两边的歌词肉眼看着都像对的）。
+            playbackService?.reloadCurrentLyric()
+        }
         chkTitleFromFilename.isChecked = prefs.getBoolean(KEY_TITLE_FROM_FILENAME, false)
         checkByTag(rgLyric, prefs.getInt(KEY_LYRIC_SIZE, 18))
         checkByTag(rgUi, prefs.getInt(KEY_UI_SIZE, 15))
@@ -4821,6 +4929,7 @@ class MainActivity : AppCompatActivity() {
         val rgDesktopAlpha = view.findViewById<RadioGroup>(R.id.rgDesktopAlpha)
         val chkLyricsLocked = view.findViewById<CheckBox>(R.id.chkLyricsLocked)
         val chkDesktopCenter = view.findViewById<CheckBox>(R.id.chkDesktopCenter)
+        val chkDesktopThreeLines = view.findViewById<CheckBox>(R.id.chkDesktopThreeLines)
         val chkNoSwipe = view.findViewById<CheckBox>(R.id.chkNoSwipeSwitch)
         chkNoSwipe.isChecked = prefs.getBoolean("no_swipe_switch", false)
         val chkMixAudio = view.findViewById<CheckBox>(R.id.chkMixAudio)
@@ -4889,6 +4998,16 @@ class MainActivity : AppCompatActivity() {
         checkByTag(rgDesktopAlpha, prefs.getInt(KEY_DESKTOP_ALPHA, 1))
         chkLyricsLocked.isChecked = prefs.getBoolean(KEY_DESKTOP_LOCKED, false)
         chkDesktopCenter.isChecked = prefs.getBoolean(KEY_DESKTOP_CENTER, false)
+        // 3.1.5：上下句浮动歌词（默认开）
+        chkDesktopThreeLines.isChecked =
+            prefs.getBoolean(DesktopLyricsOverlay.KEY_THREE_LINES, true)
+        chkDesktopThreeLines.setOnCheckedChangeListener { _, checked ->
+            prefs.edit().putBoolean(DesktopLyricsOverlay.KEY_THREE_LINES, checked).apply()
+            // 立即生效：悬浮窗已经显示时，下一次进度回调就会按新模式重排，
+            // 但内容是靠「文本变了才刷新」判断的 —— 切换模式时文字可能没变，
+            // 所以这里主动踢一次样式刷新，让用户在关掉对话框前就看到变化。
+            playbackService?.refreshDesktopLyricsStyle()
+        }
         // 桌面歌词文字颜色：短按选色（即时生效），长按恢复默认白色
         val btnDesktopColor = view.findViewById<Button>(R.id.btnDesktopColor)
         btnDesktopColor.setOnClickListener {
@@ -4950,6 +5069,10 @@ class MainActivity : AppCompatActivity() {
                     .putInt(KEY_DESKTOP_ALPHA, tagOf(rgDesktopAlpha))
                     .putBoolean(KEY_DESKTOP_LOCKED, chkLyricsLocked.isChecked)
                     .putBoolean(KEY_DESKTOP_CENTER, chkDesktopCenter.isChecked)
+                    .putBoolean(
+                        DesktopLyricsOverlay.KEY_THREE_LINES,
+                        chkDesktopThreeLines.isChecked
+                    )
                     .putBoolean("no_swipe_switch", chkNoSwipe.isChecked)
                     .putBoolean(KEY_MIX_AUDIO, chkMixAudio.isChecked)
                     .putBoolean(MediaPlaybackService.KEY_PER_SONG, chkPerSong.isChecked)
@@ -9109,6 +9232,44 @@ class MainActivity : AppCompatActivity() {
         if (glassRefreshing) return
         glassRefreshing = true
         android.view.Choreographer.getInstance().postFrameCallback { frameCallback(it) }
+    }
+
+    /**
+     * 强制重抓一次玻璃快照（3.1.5）。
+     *
+     * 为什么需要：切后台再回前台时，浮层里那张快照还是离开前的旧图 ——
+     * 期间界面可能已经换了页、换了歌、换了封面。而 `updateForFrame()` 有
+     * 「上一帧太贵就跳过」的自适应，回前台第一帧很可能正好被跳过，
+     * 于是旧图会**留在屏幕上**直到下一次成功捕获。
+     *
+     * 用户看到的就是「底部有一层内容，但不是现在这一页」——
+     * 和弱志截图里那种「糊着播放页按钮的悬浮层」是同一类观感问题。
+     *
+     * 这里传一个极大的预算，绕过跳帧逻辑，确保这一次真的重抓。
+     */
+    private fun forceGlassRecapture() {
+        if (!::bottomNav.isInitialized || !::miniPlayer.isInitialized) return
+        val navBg = bottomNav.background
+        val miniBg = miniPlayer.background
+        if (navBg !is DockGlassDrawable && miniBg !is DockGlassDrawable) return
+        // 回前台时视图可能还没测量完（bounds 为空会直接返回 false），
+        // 所以放到下一帧再抓一次。
+        bottomNav.post {
+            if (isFinishing || isDestroyed) return@post
+            var redrew = false
+            (bottomNav.background as? DockGlassDrawable)?.let {
+                if (it.updateForFrame(frameBudgetMs = Long.MAX_VALUE)) redrew = true
+            }
+            if (miniPlayer.visibility == View.VISIBLE) {
+                (miniPlayer.background as? DockGlassDrawable)?.let {
+                    if (it.updateForFrame(frameBudgetMs = Long.MAX_VALUE)) redrew = true
+                }
+            }
+            if (redrew) {
+                if (bottomNav.isShown) bottomNav.invalidate()
+                if (miniPlayer.visibility == View.VISIBLE) miniPlayer.invalidate()
+            }
+        }
     }
 
     private fun stopGlassRefresh() {

@@ -100,6 +100,39 @@ object SubtitleParser {
         else fullWidthBracketRe.replace(text) { m -> "[" + m.groupValues[1] + "]" }
 
     /**
+     * 文本里是否有**可信的**时间标签（3.1.5）。
+     *
+     * 只回答「有没有」，不做完整解析 —— 供 [Id3LyricsParser] 判断「USLT 里塞的
+     * 到底是纯文本歌词，还是整份 LRC」。
+     *
+     * ⚠️ 不能改用 `parse()` 再看结果：`parse()` 在认不出时间时会退回
+     * [parsePlainText]，给每行编一个 4 秒的假时间，那种结果看起来「有时间」，
+     * 但全是错的 —— 用它判断会把纯文本歌词误判成 LRC，滚动反而更乱。
+     *
+     * 只扫前 [SCAN_LINES] 行：真实 LRC 几乎都在开头几行就出现时间标签；
+     * 全量扫描长文件没必要（这个函数会被每首歌调用）。
+     */
+    fun hasTimestamp(text: String): Boolean {
+        val normalized = normalizeBrackets(text)
+        var scanned = 0
+        for (line in normalized.lines()) {
+            val t = line.trim()
+            if (t.isEmpty()) continue
+            if (vttTimeRe.containsMatchIn(t) ||
+                lrcHmsTimeRe.containsMatchIn(t) ||
+                lrcTimeRe.containsMatchIn(t)
+            ) {
+                return true
+            }
+            if (++scanned >= SCAN_LINES) break
+        }
+        return false
+    }
+
+    /** [hasTimestamp] 的扫描行数上限。 */
+    private const val SCAN_LINES = 40
+
+    /**
      * 无时间戳的纯文本歌词（.txt）：每行一个条目，固定间隔展示，可滚动查看全文。
      *
      * 3.1.1：清掉残留的时间标签。走到这里说明整份文件一个时间戳都没认出来，

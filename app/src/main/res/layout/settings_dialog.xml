@@ -732,6 +732,19 @@
 
             <View style="@style/SettingsDivider" />
 
+            <!-- 3.1.5：歌词来源优先级（B站「月宫ルナ」：「外置歌词优先级大于内嵌歌词，
+                 我觉得这算是一个小瑕疵」）。默认关 = 保持外置优先，老行为不变。 -->
+            <CheckBox
+                android:id="@+id/chkLyricEmbeddedFirst"
+                style="@style/SettingsSwitch"
+                android:text="@string/lyric_embedded_first" />
+
+            <TextView
+                style="@style/SettingsHint"
+                android:text="@string/lyric_embedded_first_hint" />
+
+            <View style="@style/SettingsDivider" />
+
             <CheckBox
                 android:id="@+id/chkLyricon"
                 style="@style/SettingsSwitch"
@@ -955,6 +968,19 @@
                 <TextView
                     style="@style/SettingsHint"
                     android:text="@string/desktop_lyrics_center_hint" />
+
+                <View style="@style/SettingsDivider" />
+
+                <!-- 3.1.5：上下句浮动歌词（B站「邪恶西瓜猫」要的桌面浮动歌词）。
+                     默认开：这本来就是他要的形态；关掉退回 1.32 的单句样式。 -->
+                <CheckBox
+                    android:id="@+id/chkDesktopThreeLines"
+                    style="@style/SettingsSwitch"
+                    android:text="@string/desktop_lyrics_three_lines" />
+
+                <TextView
+                    style="@style/SettingsHint"
+                    android:text="@string/desktop_lyrics_three_lines_hint" />
             </LinearLayout>
         </LinearLayout>
         </LinearLayout>
