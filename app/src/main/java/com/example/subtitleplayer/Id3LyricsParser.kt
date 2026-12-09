@@ -13,8 +13,9 @@ import java.nio.charset.Charset
  */
 object Id3LyricsParser {
 
-    private const val MAX_TAG_BYTES = 2 * 1024 * 1024
     private const val MAX_PIC_BYTES = 16 * 1024 * 1024
+    private const val MAX_TAG_BYTES = MAX_PIC_BYTES
+    private const val MAX_LYRIC_FRAME_BYTES = 2 * 1024 * 1024
 
     /**
      * 帧边界坏掉时最多重新同步几次（3.1.5）。
@@ -26,7 +27,7 @@ object Id3LyricsParser {
 
     fun parse(context: Context, uri: Uri): List<SubtitleLine>? {
         return try {
-            context.contentResolver.openInputStream(uri)?.use { input -> parseStream(input) }
+            context.contentResolver.openInputStream(uri)?.use { input -> parseStream(input) { PlaybackLog.log("embedded lyric: $it") } }
         } catch (e: Exception) {
             null
         }
@@ -269,13 +270,16 @@ object Id3LyricsParser {
     }
 
     /** 只读文件头部：ID3v2 标签位于文件最前，无需读取整个音频文件。 */
-    internal fun parseStream(input: InputStream): List<SubtitleLine>? {
+    internal fun parseStream(input: InputStream, report: (String) -> Unit = {}): List<SubtitleLine>? {
         val header = ByteArray(10)
         if (!readFully(input, header)) return null
         if (header[0] != 'I'.code.toByte() ||
             header[1] != 'D'.code.toByte() ||
             header[2] != '3'.code.toByte()
         ) {
+            val magic = header.copyOfRange(0, 4).toString(Charsets.ISO_8859_1)
+            val container = when { magic == "fLaC" -> "FLAC"; magic == "OggS" -> "Ogg"; magic == "RIFF" -> "RIFF"; String(header, 4, 4, Charsets.ISO_8859_1) == "ftyp" -> "MP4"; else -> "unknown" }
+            report("container=$container: no leading ID3 tag")
             return null
         }
         val major = header[3].toInt() and 0xFF
@@ -286,7 +290,8 @@ object Id3LyricsParser {
         // （同文件的 [extractPicture] 早就支持 v2.2 的 PIC 帧，只有歌词这条路径漏了。）
         if (major != 2 && major != 3 && major != 4) return null
         val tagSize = synchsafe(header, 6)
-        if (tagSize <= 0 || tagSize > MAX_TAG_BYTES) return null
+        report("ID3v2.$major tagBytes=$tagSize")
+        if (tagSize <= 0 || tagSize > MAX_TAG_BYTES) { report("invalid or oversized tag"); return null }
 
         val body = ByteArray(tagSize)
         val got = readFullyLen(input, body)
@@ -297,7 +302,23 @@ object Id3LyricsParser {
         // 否则帧边界整体错位 —— 越界后旧实现直接 break，结果就是「歌词读出几句就没了」。
         val flags = header[5].toInt() and 0xFF
         val decoded = if ((flags and 0x80) != 0) deUnsynchronise(body, got) else body to got
-        return parseBody(decoded.first, decoded.second, major)
+        val bytes = decoded.first
+        val len = decoded.second
+        val start = if ((flags and 0x40) == 0) 0 else when (major) {
+            3 -> {
+                if (len < 10) return null
+                val size = java.nio.ByteBuffer.wrap(bytes).int
+                if (size !in 6..(len - 4)) return null
+                size + 4 // v2.3 excludes the size field itself
+            }
+            4 -> {
+                val size = synchsafe(bytes, 0)
+                if (size !in 6..len) return null
+                size // v2.4 includes the size field
+            }
+            else -> return null // v2.2 compression
+        }
+        return parseBody(bytes, len, major, start, report).also { report("lines=${it?.size ?: 0}") }
     }
 
     /**
@@ -363,13 +384,13 @@ object Id3LyricsParser {
      * 现在改为**重新同步**：从下一字节起找下一个合法帧头继续读，最多重试 [MAX_RESYNC] 次。
      * 找不到就只能停（再往下就是音频数据，硬扫会误命中）。
      */
-    internal fun parseBody(body: ByteArray, bodyLen: Int, major: Int): List<SubtitleLine>? {
+    internal fun parseBody(body: ByteArray, bodyLen: Int, major: Int, start: Int = 0, report: (String) -> Unit = {}): List<SubtitleLine>? {
         val usltLines = mutableListOf<String>()
         // v2.2 无时间戳的歌词也先收着：万一里面其实是 LRC，[timedFromUslt] 会转成带时间的行
         val syltLines = mutableListOf<SubtitleLine>()
         val idLen = if (major == 2) 3 else 4
         val headLen = if (major == 2) 6 else 10
-        var pos = 0
+        var pos = start
         var resyncs = 0
         while (pos + headLen <= bodyLen) {
             if (body[pos] == 0.toByte()) break // padding 开始
@@ -411,8 +432,11 @@ object Id3LyricsParser {
                 pos = next
                 continue
             }
-            val data = ByteArray(frameSize)
-            System.arraycopy(body, dataStart, data, 0, frameSize)
+            pos = dataStart + frameSize
+            if (frameId != "USLT" && frameId != "SYLT" && frameId != "ULT" && frameId != "SLT") continue
+            report("frame=$frameId bytes=$frameSize")
+            if (frameSize > MAX_LYRIC_FRAME_BYTES) continue
+            val data = body.copyOfRange(dataStart, pos)
             when (frameId) {
                 // ULT / SLT 是 v2.2 的旧名，v2.3 起才叫 USLT / SYLT
                 "USLT", "ULT" -> parseUslt(data)?.let { lines ->
@@ -421,7 +445,6 @@ object Id3LyricsParser {
                 }
                 "SYLT", "SLT" -> parseSylt(data)?.let { syltLines.addAll(it) }
             }
-            pos = dataStart + frameSize
         }
         if (syltLines.isNotEmpty()) return syltLines
         if (usltLines.isNotEmpty()) {
@@ -523,7 +546,7 @@ object Id3LyricsParser {
         if (data.size < 7) return null
         val encoding = data[0].toInt() and 0xFF
         val format = data[4].toInt() and 0xFF
-        if (format != 1) return null // 只支持毫秒时间戳
+        if (format != 2) return null // 1 是 MPEG 帧序号，2 才是毫秒
         val descEnd = findTerminator(data, 6, encoding)
         if (descEnd < 0) return null
 

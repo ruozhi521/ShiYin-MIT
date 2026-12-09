@@ -36,14 +36,14 @@ class Id3LyricsParserTest {
 
     @Test
     fun `SYLT 同步歌词带时间戳解析`() {
-        // encoding=3(UTF-8) + lang(3) + format(1)=1 + type(1) + desc\0 + [text\0 + ts(4 大端)]
+        // encoding=3(UTF-8) + lang(3) + format(1)=2 + type(1) + desc\0 + [text\0 + ts(4 大端)]
         val text1 = "第一句".toByteArray(Charsets.UTF_8)
         val text2 = "第二句".toByteArray(Charsets.UTF_8)
         val ts1 = 1000 // 大端 4 字节
         val ts2 = 3000
         val data = byteArrayOf(
             3, 'z'.code.toByte(), 'h'.code.toByte(), '0'.code.toByte(),
-            1, 1, 0 // format=1, type=1, desc 结束
+            2, 1, 0 // format=2, type=1, desc 结束
         ) + text1 + byteArrayOf(0,
             (ts1 shr 24).toByte(), (ts1 shr 16).toByte(), (ts1 shr 8).toByte(), ts1.toByte()
         ) + text2 + byteArrayOf(0,
@@ -118,6 +118,23 @@ class Id3LyricsParserTest {
         out[9] = (size and 0x7F).toByte()
         System.arraycopy(body, 0, out, 10, body.size)
         return out
+    }
+
+    @Test fun `封面超过2MiB仍能读取后续歌词`() {
+        val body = frame("APIC", ByteArray(2 * 1024 * 1024 + 1)) + frame("USLT", usltData("有歌词"))
+        assertEquals("有歌词", Id3LyricsParser.parseStream(id3Tag(3, body).inputStream())?.single()?.text)
+    }
+
+    @Test fun `跳过v23和v24扩展头`() {
+        for (v in listOf(3, 4)) {
+            val ext = if (v == 3) byteArrayOf(0,0,0,6,0,0,0,0,0,0) else byteArrayOf(0,0,0,6,1,0)
+            val body = ext + frame("USLT", usltData("有歌词"))
+            assertEquals("有歌词", Id3LyricsParser.parseStream(id3Tag(v, body, 0x40).inputStream())?.single()?.text)
+        }
+    }
+
+    @Test fun `不把MPEG帧序号当作毫秒`() {
+        assertNull(Id3LyricsParser.parseSylt(byteArrayOf(0,101,110,103,1,1,0,65,0,0,0,3,-24)))
     }
 
     // ---- ① ID3v2.2 ----

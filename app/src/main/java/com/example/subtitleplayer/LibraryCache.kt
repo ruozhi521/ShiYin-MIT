@@ -27,6 +27,7 @@ object LibraryCache {
     }
 
     fun save(context: Context, lib: MusicLibrary) {
+        val t0 = System.currentTimeMillis()
         try {
             val songs = JSONArray()
             for (s in lib.allSongs) {
@@ -71,9 +72,43 @@ object LibraryCache {
                 for ((k, v) in lib.folderCovers) covers.put(k, v.toString())
                 root.put("folderCovers", covers)
             }
-            File(context.filesDir, FILE_NAME).writeText(root.toString())
+            // ⚠️ 必须 tmp + fsync + rename，不能直接 writeText
+            //
+            // 这是全项目唯一一个「没做原子写」的存储：FavoritesManager、
+            // TreeOrderStore、HiddenStore、AddedTimeStore、CustomPlaylistStore、
+            // RecentPlaylist 六个都用 tmp+rename，偏偏最大的这个（曲库本体，
+            // 1164 首约几百 KB）直接覆盖原文件。
+            //
+            // 后果：写到一半进程被杀 / 断电 / 存储写满 → 文件是半截的 →
+            // 下次 load() 解析抛异常 → 返回 null → 用户看到「曲库空了」。
+            // 而这跟用 JSON 还是 SQLite 无关 —— 用 SQLite 也可能写到一半断电，
+            // 关键是写入是否原子。粉丝（月宮ルナ）提「换成 SQL 可靠性更好」，
+            // 方向对，但真正的病根在这里。
+            //
+            // 为什么还要 fsync：只 rename 不 fsync，断电后可能得到一个
+            // **长度为 0 的文件**（内容还在页缓存里没落盘，但目录项已改名）。
+            // 那种情况比半截 JSON 更难查 —— 文件存在、大小为 0、解析失败。
+            val f = File(context.filesDir, FILE_NAME)
+            val tmp = File(f.parentFile, FILE_NAME + ".tmp")
+            val json = root.toString()
+            val tBuild = System.currentTimeMillis() - t0
+            java.io.FileOutputStream(tmp).use { out ->
+                out.write(json.toByteArray(Charsets.UTF_8))
+                out.flush()
+                out.fd.sync()
+            }
+            if (!tmp.renameTo(f)) {
+                // rename 失败（极少数文件系统）：退回直接覆盖，并清掉 tmp
+                f.writeText(json)
+                tmp.delete()
+            }
+            PlaybackLog.log(
+                "cache saved: build=${tBuild}ms total=${System.currentTimeMillis() - t0}ms " +
+                    "songs=${lib.allSongs.size} bytes=${json.length}"
+            )
         } catch (e: Exception) {
             // 缓存失败不影响主流程
+            PlaybackLog.log("cache save FAILED: ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
@@ -81,7 +116,13 @@ object LibraryCache {
         return try {
             val t0 = System.currentTimeMillis()
             val file = File(context.filesDir, FILE_NAME)
-            if (!file.exists()) return null
+            if (!file.exists()) {
+                PlaybackLog.log("cache load: no file")
+                return null
+            }
+            // 文件大小是判断「要不要上 SQL」的关键数据之一：
+            // 1164 首的 JSON 约几百 KB，如果哪天涨到几十 MB，才值得考虑换存储。
+            val fileBytes = file.length()
             val text = file.readText()
             val tRead = System.currentTimeMillis() - t0
             val root = JSONObject(text)
@@ -174,7 +215,6 @@ object LibraryCache {
                 grouped
             }
             val tGroup = System.currentTimeMillis() - t0
-
             // 3.0.6：文件夹封面（可选字段，旧缓存没有 → 空表）
             val covers = mutableMapOf<String, android.net.Uri>()
             root.optJSONObject("folderCovers")?.let { o ->
@@ -188,7 +228,9 @@ object LibraryCache {
 
             PlaybackLog.log(
                 "cache parse: read=${tRead}ms json=${tJson}ms songs=${tSongs}ms " +
-                    "lyrics=${tLyrics}ms group=${tGroup}ms n=${songs.size}"
+                    "lyrics=${tLyrics}ms group=${tGroup}ms " +
+                    "total=${System.currentTimeMillis() - t0}ms " +
+                    "n=${songs.size} bytes=$fileBytes"
             )
 
             MusicLibrary(

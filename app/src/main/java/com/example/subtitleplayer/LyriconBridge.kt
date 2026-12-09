@@ -52,23 +52,21 @@ class LyriconBridge(private val context: Context) {
                 p.player.setSong(null)
                 return
             }
-            val lines = lyricLines.mapIndexedNotNull { idx, line ->
-                if (line.text.isBlank()) return@mapIndexedNotNull null
-                RichLyricLine(
-                    begin = line.startMs.toLong(),
-                    end = (if (line.endMs > line.startMs) line.endMs else line.startMs + 1000).toLong(),
-                    text = line.text,
-                    secondary = null,
-                    translation = translations[idx]?.takeIf { it.isNotBlank() },
-                    words = null
-                )
-            }
+            // 3.1.6：时间轴修正在 [LyriconLineRules] 里做。
+            //
+            // 关键点：`.lrc` 与「内嵌歌词」的 endMs 都是 `Int.MAX_VALUE`（解析器的
+            // 「延续到最后」约定），直接推出去会让第一行的 end 变成 24.8 天、
+            // 覆盖整个时间轴 → 模块永远停在第 1 行。粉丝实测的
+            // 「vtt 正常刷新，lrc 和内嵌都不刷新」正是这一处造成的。
+            val lines = LyriconLineRules.toRichLines(lyricLines, translations)
             p.player.setSong(
                 LyriconSong(
                     id = song.uri.toString(),
                     name = song.title,
                     artist = song.artist.ifBlank { song.folder }.ifBlank { null },
-                    duration = durationMs.toLong(),
+                    // duration 传 0 时模块可能算不出进度，用歌词末尾兜底
+                    duration = if (durationMs > 0) durationMs.toLong()
+                    else lines.lastOrNull()?.end ?: 0L,
                     lyrics = lines
                 )
             )

@@ -2,6 +2,7 @@ package com.example.subtitleplayer
 
 import android.net.Uri
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -129,9 +130,48 @@ class LibraryTreeTest {
     }
 
     @Test
-    fun `按名称排序与默认顺序一致`() {
+    fun `按名称排序与默认顺序在纯歌单场景下顺序相同`() {
+        // 四个根节点都是「有歌的歌单」，没有纯目录 ——
+        // 此时两种模式的差异（纯目录是否前置）不体现，顺序自然一致。
         val roots = LibraryTree.build(fourRoots(), sortMode = LibraryTree.SORT_NAME)
         assertEquals(listOf("A", "B", "C", "D"), roots.map { it.name })
+    }
+
+    @Test
+    fun `按名称排序与默认顺序在混有目录时必须不同`() {
+        // 3.1.6 修的 bug（B站「月宫ルna」：「文件夹排序方式没变化」）：
+        //
+        // 原来 SORT_NAME 和 SORT_DEFAULT 都落到同一个 else 分支，
+        // 产出**完全相同**的顺序 —— 她从「默认顺序」切到「按名称」，
+        // 列表一个像素都没动。
+        //
+        // 用例按她的实际数据构造：RJ 开头的都是「有歌的歌单」，
+        // VJ01005847 是「纯目录」（只有子文件夹、自己没有歌）。
+        // - 按名称：V > R，VJ 必须排在所有 RJ 之后
+        // - 默认顺序：纯目录在前，VJ 必须排最前
+        val playlists = listOf(
+            playlist("RJ01005847", listOf("1.mp3")),
+            playlist("RJ303488", listOf("2.mp3")),
+            playlist("VJ01005847/sub", listOf("3.mp3"))
+        )
+        val byName = LibraryTree.build(playlists, sortMode = LibraryTree.SORT_NAME)
+        val byDefault = LibraryTree.build(playlists, sortMode = LibraryTree.SORT_DEFAULT)
+
+        // 按名称：纯目录也是一视同仁按名字排 → V 在最后
+        //
+        // RJ 之间的顺序由 NameOrder 的**自然排序**决定，不是字典序：
+        // RJ303488 的数字段是 6 位，RJ01005847 去掉前导零是 7 位 → 位数少的在前。
+        // （第一版断言我按字典序写成了 RJ01005847 在前，被这个用例当场纠正。）
+        assertEquals(listOf("RJ303488", "RJ01005847", "VJ01005847"), byName.map { it.name })
+        // 默认顺序：纯目录前置
+        assertEquals(listOf("VJ01005847", "RJ303488", "RJ01005847"), byDefault.map { it.name })
+        // 两者必须真的不同，否则这个开关就是假的
+        assertTrue(
+            "「按名称」与「默认顺序」产生相同顺序 = 切换下拉看起来没生效",
+            byName.map { it.path } != byDefault.map { it.path }
+        )
+        // 她的核心诉求：VJ 应该排最后
+        assertEquals("VJ01005847", byName.last().name)
     }
 
     @Test

@@ -1473,9 +1473,24 @@ class MainActivity : AppCompatActivity() {
                 if (prefs.getBoolean(KEY_AUTO_SCAN, false)) {
                     scanLibrary()
                 } else {
-                    // 3.1：缓存加载已转后台线程。静默重扫必须等它填完 library 再起，
-                    // 否则会读到 null（旧代码同步执行时天然有序，改异步后要显式保证）。
-                    loadCachedLibrary { scanLibrary(silent = true) }
+                    // 3.1.6：**只读缓存，不再静默重扫**。
+                    //
+                    // 粉丝「月宫ルナ」反馈：「启动时无论有没有文件变化或者勾选开关
+                    // 都会自动扫描文件夹造成不必要的资源占用」。
+                    //
+                    // 她说的没错，而且比"多余扫描"更糟 —— 原来那两个分支**都会扫**：
+                    //   勾选 → scanLibrary()（全量扫描）
+                    //   不勾 → loadCachedLibrary { scanLibrary(silent = true) }（也是扫描）
+                    // 开关只影响"先读缓存还是直接扫"，完全没影响"扫不扫"。
+                    // 于是「启动时自动扫描文件夹」这个开关等于不存在。
+                    //
+                    // 现在不勾就真的只读缓存。代价是：库里有新增文件时不会自动发现，
+                    // 需要用户点「重新扫描」。这正是该开关的字面承诺。
+                    //
+                    // ⚠️ 缓存为空时 loadCachedLibrary 会提示「没有上次的扫描结果，
+                    // 请选择文件夹或点重新扫描」—— 首次使用且关掉自动扫描的用户，
+                    // 看到的是一句明确指引，而不是一片莫名的空白。
+                    loadCachedLibrary()
                 }
             } else {
                 toast(getString(R.string.choose_folder_again))
@@ -3840,19 +3855,21 @@ class MainActivity : AppCompatActivity() {
         } else {
             line.text
         }
-        // 内嵌标签里的歌词没有可写回的文件 —— 先说清楚，别让用户打完字才失败
+        // 改不了原文时要说清**真实原因**，别一律甩「内嵌」—— 见 [LyricEditRules.reasonOf]。
+        // 粉丝「载着余晖的小船」：明明没有内嵌歌词也被这么告知，改不了还一头雾水。
         if (!isTranslation) {
-            val name = lastLyricName
-            when {
-                name == "内嵌歌词" -> {
+            when (LyricEditRules.reasonOf(lastLyricName)) {
+                LyricEditRules.Reason.EMBEDDED -> {
                     toast(getString(R.string.lyric_edit_readonly))
                     return
                 }
-                // vtt/srt 与 lrc 的格式不同，[LyricEditRules] 只懂方括号时间戳
-                name != null && name.endsWith(".vtt", true) -> {
+                // vtt/srt/txt 与 lrc 的格式不同，[LyricEditRules] 只懂方括号时间戳
+                LyricEditRules.Reason.NOT_LRC -> {
                     toast(getString(R.string.lyric_edit_not_lrc))
                     return
                 }
+                // NO_SOURCE / null：需要实际读文件才知道，交给 saveOriginalLine 处理
+                else -> Unit
             }
         }
         val et = android.widget.EditText(this).apply {
@@ -3921,7 +3938,9 @@ class MainActivity : AppCompatActivity() {
             try {
                 val src = readLyricSourceText(song)
                 if (src == null) {
-                    runOnUiThread { toast(getString(R.string.lyric_edit_readonly)) }
+                    // 走到这里说明**真的找不到源文件**（内嵌/非 lrc 已在弹框前拦下）。
+                    // 原来这里也弹「来自内嵌标签」，属于误导 —— 见 [LyricEditRules.Reason]。
+                    runOnUiThread { toast(getString(R.string.lyric_edit_no_source)) }
                     return@Thread
                 }
                 val entries = SubtitleParser.lrcEntries(src)
@@ -7614,23 +7633,85 @@ class MainActivity : AppCompatActivity() {
 
     /** 读出本歌歌词源文本：外置 .lrc（与播放同一匹配规则）优先，其次应用内识别兜底。 */
     private fun readLyricSourceText(song: Song): String? {
+        val stem = song.fileStem.ifBlank {
+            song.uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: ""
+        }
         val ref = library?.let { LibraryScanner.findLyric(song, it.lyrics) }
         if (ref != null && ref.displayName.endsWith(".lrc", true)) {
             val bytes = contentResolver.openInputStream(ref.uri)?.use { it.readBytes() }
             if (bytes != null && bytes.isNotEmpty()) return LyricOffset.decodeLrcText(bytes)
         }
-        val stem = song.fileStem.ifBlank {
-            song.uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: ""
-        }
         if (stem.isNotBlank()) {
             val f = java.io.File(filesDir, "asr_lrc/$stem.lrc")
             if (f.exists()) return LyricOffset.decodeLrcText(f.readBytes())
+        }
+        // 3.1.6：曲库索引里**没有**这首歌的歌词 → 直接问音频同目录。
+        //
+        // 补的是 ASR 刚写完、索引还没刷新那段空窗期（`rescanFolderForAsr` 是异步的）。
+        // 粉丝「载着余晖的小船」反馈的「改不了原文」正是撞在这里 ——
+        // 旧版还会把这种情况误报成「来自内嵌标签」。
+        //
+        // 只在 ref == null 时启用：索引里明明有歌词（哪怕是 vtt）说明数据源是清楚的，
+        // 这时绕过索引去找别的 .lrc 反而可能改到一份没在显示的歌词。
+        if (ref == null) {
+            findSiblingLrc(song, stem)?.let { sibling ->
+                val bytes = contentResolver.openInputStream(sibling)?.use { it.readBytes() }
+                if (bytes != null && bytes.isNotEmpty()) return LyricOffset.decodeLrcText(bytes)
+            }
+        }
+        return null
+    }
+
+    /**
+     * 音频同目录里的同名 `.lrc`（SAF 直查，绕过曲库索引）。
+     *
+     * 与 [SpeechRecManager] 建 lrc 目标时用的是同一套 SAF 定位思路：
+     * 按 tree → 父目录 → 同名列名匹配。区别是这里只查、不建。
+     *
+     * 调用方都是后台线程（编辑保存 / 偏移写入 / 偏移标签刷新），
+     * 目录列举的几十毫秒不会卡界面。
+     */
+    private fun findSiblingLrc(song: Song, stem: String): Uri? {
+        if (stem.isBlank()) return null
+        val docId = try {
+            DocumentsContract.getDocumentId(song.uri)
+        } catch (e: Exception) {
+            return null
+        }
+        val target = "$stem.lrc"
+        for (tree in savedTreeUris()) {
+            try {
+                val treeDocId = DocumentsContract.getTreeDocumentId(tree)
+                if (docId != treeDocId && !docId.startsWith("$treeDocId/")) continue
+                val parentDocId = if (docId.contains('/')) docId.substringBeforeLast('/') else treeDocId
+                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentDocId)
+                contentResolver.query(
+                    childrenUri,
+                    arrayOf(
+                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        DocumentsContract.Document.COLUMN_DISPLAY_NAME
+                    ),
+                    null, null, null
+                )?.use { c ->
+                    while (c.moveToNext()) {
+                        val name = c.getString(1) ?: continue
+                        if (name.equals(target, ignoreCase = true)) {
+                            return DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0))
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                // 这个 tree 不可用（权限被撤 / 已被删）就试下一个
+            }
         }
         return null
     }
 
     /** 整串覆写歌词源文件（先拿到输出流再写入，内容已在内存备好）。 */
     private fun writeLyricSourceText(song: Song, text: String): Boolean {
+        val stem = song.fileStem.ifBlank {
+            song.uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: ""
+        }
         val ref = library?.let { LibraryScanner.findLyric(song, it.lyrics) }
         if (ref != null && ref.displayName.endsWith(".lrc", true)) {
             try {
@@ -7642,9 +7723,6 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
             }
         }
-        val stem = song.fileStem.ifBlank {
-            song.uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: ""
-        }
         if (stem.isNotBlank()) {
             val f = java.io.File(filesDir, "asr_lrc/$stem.lrc")
             if (f.exists()) {
@@ -7654,6 +7732,18 @@ class MainActivity : AppCompatActivity() {
                 } catch (e: Exception) {
                     false
                 }
+            }
+        }
+        // 3.1.6：与 [readLyricSourceText] 对应 —— 索引里没有时写回音频同目录，
+        // 否则「读得到、写不回去」会退化成保存失败。
+        if (ref == null) {
+            val sibling = findSiblingLrc(song, stem) ?: return false
+            return try {
+                contentResolver.openOutputStream(sibling)?.use {
+                    it.write(text.toByteArray(Charsets.UTF_8))
+                } != null
+            } catch (e: Exception) {
+                false
             }
         }
         return false

@@ -460,6 +460,7 @@
     <string name="lyric_edit_saved">已保存</string>
     <string name="lyric_edit_saved_in_app">已保存（这首歌的歌词在应用内，未能写回音频目录）</string>
     <string name="lyric_edit_readonly">这首歌的歌词来自内嵌标签，无法改原文</string>
+    <string name="lyric_edit_no_source">找不到这首歌的歌词文件，改不了原文（刚生成歌词时请稍等几秒，或点设置里的「重新扫描」）</string>
     <string name="lyric_edit_failed">保存失败：没能在歌词文件里找到这一行</string>
     <string name="lyric_edit_empty">内容不能为空</string>
     <string name="lyric_retranslate_ok">这一行已重新翻译</string>

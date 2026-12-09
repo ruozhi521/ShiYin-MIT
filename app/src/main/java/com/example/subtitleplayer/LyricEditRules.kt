@@ -84,4 +84,60 @@ internal object LyricEditRules {
         val t = text.trim()
         return entries.indexOfFirst { it.startMs == startMs && it.text.trim() == t }
     }
+
+    /**
+     * 「改不了原文」的真实原因（3.1.6）。
+     *
+     * ## 为什么要分清原因
+     *
+     * B站粉丝「载着余晖的小船」：
+     * > 为啥想修改原文就提示歌词来自内嵌标签不能修改。但明明根本就没台本也没有
+     * > 其他字幕文件，在音乐标签里查看该音频也没有内嵌歌词……也就是改不了原文
+     *
+     * 他没看错 —— **那条提示在撒谎**。原来无论什么原因失败，都弹同一句
+     * 「来自内嵌标签」。而实际上失败有三种完全不同的成因：
+     *
+     * 1. **真的是内嵌歌词**（USLT/SYLT）：没有可写回的文件，只能改缓存里那份
+     * 2. **歌词是 vtt/srt/txt**：[LyricEditRules] 只懂方括号时间戳，
+     *    写回去会毁掉这些格式
+     * 3. **找不到歌词源文件**：索引还没刷新（刚识别完）、文件被移走、或没有写权限
+     *
+     * 第 3 种最常见也最冤 —— 歌词明明显示在屏幕上，却说"来自内嵌标签"。
+     * 提示一个错误的方向，用户当然一头雾水。
+     *
+     * ## 为什么做成不读文件的纯函数
+     *
+     * 前两种只凭「歌词来源名」就能判定，不需要 IO，所以编辑框弹出前就能拦；
+     * 第三种必须实际尝试读文件才知道（见调用方对 `sourceText == null` 的处理）。
+     */
+    enum class Reason {
+        /** 内嵌标签（USLT/SYLT），没有可写回的文件。 */
+        EMBEDDED,
+
+        /** 非 lrc 格式（vtt/srt/txt），本编辑器不支持。 */
+        NOT_LRC,
+
+        /** 找不到歌词源文件：索引未刷新 / 文件被移走 / 无写权限。 */
+        NO_SOURCE
+    }
+
+    /** 外置歌词里**可以**原地改原文的扩展名（其它格式写回去会坏）。 */
+    private val editableExts = setOf("lrc")
+
+    /**
+     * 只凭歌词来源名就能判定的原因；返回 null 表示「需要实际读文件才知道」。
+     *
+     * @param lyricName Service 给出的来源名：`内嵌歌词` / `识别歌词` / 外置文件名 / null
+     */
+    fun reasonOf(lyricName: String?): Reason? {
+        val name = lyricName?.trim().orEmpty()
+        if (name.isEmpty()) return null      // 来源未知，交给读文件判定
+        if (name == LyricSourceRules.EMBEDDED_LABEL) return Reason.EMBEDDED
+        // 识别歌词存在应用内 asr_lrc 目录，是可以改的
+        if (name == "识别歌词") return null
+        // 外置文件：只有 .lrc 可编辑
+        val ext = name.substringAfterLast('.', "").lowercase()
+        if (ext.isEmpty()) return null       // 没有扩展名，当成可尝试
+        return if (ext in editableExts) null else Reason.NOT_LRC
+    }
 }

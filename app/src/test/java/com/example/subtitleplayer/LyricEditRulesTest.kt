@@ -1,6 +1,7 @@
 package com.example.subtitleplayer
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -108,5 +109,66 @@ class LyricEditRulesTest {
         assertEquals(1, LyricEditRules.findEntry(entries, 5000, "同样的话"))
         assertEquals(2, LyricEditRules.findEntry(entries, 9000, "别的话"))
         assertEquals(-1, LyricEditRules.findEntry(entries, 9999, "别的话"))
+    }
+
+    // ---------- 3.1.6：改不了原文的真实原因 ----------
+    //
+    // 粉丝「载着余晖的小船」：「为啥想修改原文就提示歌词来自内嵌标签不能修改。
+    // 但明明根本就没台本也没有其他字幕文件，在音乐标签里查看该音频也没有内嵌歌词」
+    //
+    // 他没看错 —— 原来所有失败都弹同一句「来自内嵌标签」。以下用例钉住三种原因的分辨。
+
+    @Test
+    fun `内嵌歌词判定为 EMBEDDED`() {
+        assertEquals(
+            LyricEditRules.Reason.EMBEDDED,
+            LyricEditRules.reasonOf(LyricSourceRules.EMBEDDED_LABEL)
+        )
+    }
+
+    @Test
+    fun `识别歌词可以改 不拦`() {
+        // ASR 生成的歌词存在 filesDir/asr_lrc，是可写的
+        assertNull(LyricEditRules.reasonOf("识别歌词"))
+    }
+
+    @Test
+    fun `外置 lrc 可以改 不拦`() {
+        assertNull(LyricEditRules.reasonOf("歌名.lrc"))
+        // 大小写不敏感
+        assertNull(LyricEditRules.reasonOf("歌名.LRC"))
+    }
+
+    @Test
+    fun `vtt srt txt 都判定为 NOT_LRC`() {
+        // 本编辑器只懂方括号时间戳，写回这些格式会坏文件。
+        // 原来只拦 .vtt，.srt/.txt 的人能进编辑框、打完字才失败。
+        assertEquals(LyricEditRules.Reason.NOT_LRC, LyricEditRules.reasonOf("歌名.vtt"))
+        assertEquals(LyricEditRules.Reason.NOT_LRC, LyricEditRules.reasonOf("歌名.srt"))
+        assertEquals(LyricEditRules.Reason.NOT_LRC, LyricEditRules.reasonOf("字幕.txt"))
+    }
+
+    @Test
+    fun `来源未知时返回 null 交给读文件判定`() {
+        // 不能因为「不知道」就误报成内嵌
+        assertNull(LyricEditRules.reasonOf(null))
+        assertNull(LyricEditRules.reasonOf(""))
+        assertNull(LyricEditRules.reasonOf("   "))
+        // 没有扩展名的外置文件名：当成可尝试
+        assertNull(LyricEditRules.reasonOf("歌名"))
+    }
+
+    @Test
+    fun `绝不会把非内嵌来源误判成内嵌`() {
+        // 这条是本次 bug 的回归防线：EMBEDDED 只能由真正内嵌那一支产生
+        val nonEmbedded = listOf(
+            "识别歌词", "歌名.lrc", "歌名.vtt", "歌名.srt", "字幕.txt", null, ""
+        )
+        for (name in nonEmbedded) {
+            assertTrue(
+                "「$name」不该被判定为内嵌歌词",
+                LyricEditRules.reasonOf(name) != LyricEditRules.Reason.EMBEDDED
+            )
+        }
     }
 }
