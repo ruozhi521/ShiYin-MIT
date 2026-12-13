@@ -16,8 +16,6 @@
       从发现页切到音乐库时会「突然多出一块」，弱志反馈「感觉有些突兀」。
       样式与行为都对齐音乐库页的 searchEntry：同样 bg_mini 圆角底、同样不可编辑
       （focusable=false，点击直接跳搜索页），点进的是同一个搜索页。
-      文案沿用 @string/search_hint（「搜索歌单或歌曲」）——与实际搜索范围一致，
-      不写「搜索歌手/歌词」这种做不到的承诺。
     -->
     <EditText
         android:id="@+id/searchEntryDiscover"

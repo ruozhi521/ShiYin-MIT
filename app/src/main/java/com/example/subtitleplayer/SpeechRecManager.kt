@@ -5,7 +5,6 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
-import android.provider.DocumentsContract
 import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
@@ -29,8 +28,8 @@ import kotlin.math.floor
  * 2.0 改进：
  * - 模型下载按「角色 + 候选文件名」解析（HF 镜像仓库的 joiner 只有 fp32 版，
  *   之前写死 int8 名导致必 404）；hf-mirror 国内源优先，拒绝 HTML 错误页
- * - **实时识别**：每识别完一个 30s 窗口，立即把已识别行写进 lrc 文件
- *   （边识别边落盘，取消也保留已完成部分），并通过 onWindowDone 回调
+ * - **实时识别**：每个窗口的结果单独保存到本次草稿，取消也保留已完成部分，
+ *   并通过 onWindowDone 回调
  *   实时上抛（UI 预览 + 逐窗翻译联动）
  * - **台本热词**：提供台本文本时生成 sherpa hotwords 文件
  *   （modified_beam_search + 词组 1.5 分），专有名词识别率显著提升
@@ -487,7 +486,7 @@ object SpeechRecManager {
      * @param scriptText 台本文本（可空）→ 热词提升识别率
      * @param onProgress (已处理秒, 总秒)
      * @param onWindowDone 每识别完一个窗口回调一次（识别线程；linesSoFar 为累计行）
-     * @param onDone (ok, errMsg, savedWhere, lines)
+     * @param onDone (ok, errMsg, 草稿文件名, lines)，正式保存由调用方确认。
      */
     fun transcribe(
         context: Context,
@@ -500,7 +499,13 @@ object SpeechRecManager {
         onDone: (ok: Boolean, errMsg: String?, savedWhere: String?, lines: List<LrcLine>?) -> Unit
     ) {
         Thread {
-            if (!isModelReady(context)) {
+            var draft: File? = null
+            fun draftName() = draft?.takeIf { it.isFile }?.name
+            if (isCancelled()) {
+                onDone(false, "已取消", null, null)
+                return@Thread
+            }
+            if (!runCatching { isModelReady(context) }.getOrDefault(false)) {
                 onDone(false, "识别模型未就绪", null, null)
                 return@Thread
             }
@@ -515,14 +520,17 @@ object SpeechRecManager {
                 val t0 = System.currentTimeMillis()
                 var windowCount = 0
                 PlaybackLog.log("asr start uri=$audioUri script=${scriptText?.length ?: 0}chars")
-                // lrc 目标在识别开始前建好：每窗写入，边识别边落盘（取消也保留已识别部分）。
-                // SAF 写失败时自动切换应用内兜底，绝不静默丢歌词
                 AsrStage.mark(context, AsrStage.Steps.TARGET, audioUri.lastPathSegment)
-                var target = createLrcTarget(context, audioUri, treeUris)
-                if (!writeLrc(context, target, "")) {
-                    PlaybackLog.log("asr SAF target unusable -> fallback internal")
-                    target = internalLrcTarget(context, audioUri)
-                    writeLrc(context, target, "")
+                val files = LyricStore(context, audioUri, treeUris).files
+                val target = files.newVersion("draft")
+                draft = target
+                fun checkpoint(lines: List<LrcLine>) {
+                    if (lines.none { it.text.isNotBlank() }) return
+                    try {
+                        files.save(target, buildLrc(lines).toByteArray())
+                    } catch (e: Exception) {
+                        throw java.io.IOException("无法保存识别草稿，请检查剩余空间", e)
+                    }
                 }
                 // 流水线：解码线程边解码边把 16k 采样块推入队列，
                 // 识别线程凑满一窗即识别并实时上抛（首行歌词约 4-6 秒内出现）
@@ -530,10 +538,19 @@ object SpeechRecManager {
                 // 3.1：窗长从 30s 缩到 18s（重叠 1.5s → 3s）。窗越短，
                 // 切点落进词中间的概率越低 —— 这是「漏几个词」的主因，见下方注释。
                 val queue = java.util.concurrent.ArrayBlockingQueue<Any>(128)
+                val stopped = java.util.concurrent.atomic.AtomicBoolean(false)
                 val decoder = Thread {
-                    decodeToQueue(context, audioUri, queue, onProgress, isCancelled)
+                    try {
+                        decodeToQueue(context, audioUri, queue, onProgress) { stopped.get() || isCancelled() }
+                    } catch (_: InterruptedException) {
+                        // 识别提前结束时，解码可能正在等待队列腾出空间。
+                    } catch (e: Throwable) {
+                        if (!stopped.get()) {
+                            queue.clear()
+                            queue.offer(AsrError("音频解码失败：${e.message}"))
+                        }
+                    }
                 }
-                decoder.start()
                 // 3.1：音频增强会话（VAD / 降噪），整段音频复用同一个实例。
                 // 必须在识别前建好、识别后释放 —— 每窗重建会慢到不可用。
                 val enhance = AsrEnhance.newSession(
@@ -541,7 +558,9 @@ object SpeechRecManager {
                     wantVad = prefs(context).getBoolean(KEY_ASR_VAD, false),
                     wantDenoise = prefs(context).getBoolean(KEY_ASR_DENOISE, false)
                 )
+                var failure: String? = null
                 val lines = try {
+                    decoder.start()
                     // 3.1.5：构造 recognizer 是 native 崩溃最高发的一步（模型半截 / 机型不兼容）
                     AsrStage.mark(context, AsrStage.Steps.RECOGNIZER, audioUri.lastPathSegment)
                     recognizeStreaming(
@@ -556,38 +575,24 @@ object SpeechRecManager {
                                         "@${System.currentTimeMillis() - t0}ms"
                                 )
                             }
-                            // 实时：每窗完成即写盘 + 上抛（UI 预览 / 逐窗翻译联动）
-                            if (!writeLrc(context, target, buildLrc(linesSoFar))) {
-                                // 写失败（如 SAF 中途失效）：切应用内兜底
-                                PlaybackLog.log("asr writeLrc fail -> fallback internal")
-                                target = internalLrcTarget(context, audioUri)
-                                writeLrc(context, target, buildLrc(linesSoFar))
-                            }
-                            onWindowDone(linesSoFar)
+                            checkpoint(linesSoFar)
+                            if (!isCancelled()) onWindowDone(linesSoFar)
                         },
                         isCancelled
-                    ) { errMsg ->
-                        // 识别器内部报错退出（解码失败等）：也算正常收尾，清掉阶段标记
-                        AsrStage.clear(context)
-                        onDone(false, errMsg, null, null)
-                    }
+                    ) { failure = it }
                 } finally {
-                    // 增强会话持有 native 资源，必须释放（整段音频只建这一次）。
-                    // 放在 finally 里，取消 / 异常退出也不会漏。
+                    stopped.set(true)
+                    decoder.interrupt()
                     enhance.close()
                 }
-                if (lines == null) {
-                    PlaybackLog.log("asr aborted after ${System.currentTimeMillis() - t0}ms")
+                if (lines.isNullOrEmpty() || lines.none { it.text.isNotBlank() } || isCancelled()) {
                     AsrStage.clear(context)
+                    onDone(false, if (isCancelled()) "已取消" else failure ?: "没有识别到歌词", draftName(), null)
                     return@Thread
                 }
-                // 收尾：最终内容确认写入（失败切兜底重写）
                 AsrStage.mark(context, AsrStage.Steps.WRITING, audioUri.lastPathSegment)
-                if (!writeLrc(context, target, buildLrc(lines))) {
-                    target = internalLrcTarget(context, audioUri)
-                    writeLrc(context, target, buildLrc(lines))
-                }
-                val where = describeTarget(context, audioUri, target)
+                checkpoint(lines)
+                val where = target.name
                 val ms = System.currentTimeMillis() - t0
                 val audioSec = lines.lastOrNull()?.endSec ?: 0.0
                 val speedX = if (ms > 0) audioSec * 1000.0 / ms else 0.0
@@ -597,8 +602,9 @@ object SpeechRecManager {
                         "${String.format(java.util.Locale.US, "%.1f", speedX)}x realtime, " +
                         "$windowCount windows)"
                 )
-                onDone(true, null, where, lines)
                 AsrStage.clear(context)
+                if (isCancelled()) onDone(false, "已取消", where, null)
+                else onDone(true, null, where, lines)
             } catch (e: Throwable) {
                 // ⚠️ 这里必须是 Throwable 而不是 Exception（3.1.5）。
                 //
@@ -617,11 +623,11 @@ object SpeechRecManager {
                         "识别引擎加载失败（${e.javaClass.simpleName}）。\n" +
                             "请在设置 → 歌词 → 识别模型里删掉当前模型重新下载一次；" +
                             "若仍然闪退，请把「导出运行日志」的内容发给作者。",
-                        null,
+                        draftName(),
                         null
                     )
                 } else {
-                    onDone(false, "${e.javaClass.simpleName}: ${e.message}", null, null)
+                    onDone(false, e.message ?: "识别失败", draftName(), null)
                 }
             }
         }.start()
@@ -769,6 +775,7 @@ object SpeechRecManager {
             chunker.flush()
             PlaybackLog.log("asr decode done")
         } catch (e: Exception) {
+            if (e is InterruptedException || isCancelled()) return
             PlaybackLog.log("asr decode THREW: ${e.javaClass.simpleName}: ${e.message}")
             queue.put(AsrError("音频解码失败：${e.message}"))
             return
@@ -1122,153 +1129,7 @@ object SpeechRecManager {
         return merged
     }
 
-    // ---------- LRC 增量落盘 ----------
-
-    private data class LrcTarget(val safUri: Uri?, val file: File?, val desc: String)
-
-    private fun internalLrcTarget(
-        context: Context,
-        audioUri: Uri,
-        nameSuffix: String = ""
-    ): LrcTarget {
-        val stem = (audioUri.lastPathSegment ?: "lyrics")
-            .substringAfterLast('/').substringBeforeLast('.')
-        val dir = File(context.filesDir, "asr_lrc").apply { mkdirs() }
-        return LrcTarget(
-            null,
-            File(dir, "$stem$nameSuffix.lrc"),
-            "应用内 asr_lrc/$stem$nameSuffix.lrc"
-        )
-    }
-
-    /**
-     * 在 parentDocId 目录下按显示名精确查找已有文件，返回其 uri（2.14）。
-     *
-     * 为什么必须先查：SAF 的 `createDocument` **同名不覆盖**，而是自动加序号再建一个
-     * （`lrc.lrc` → `lrc(1).lrc` → `lrc(2).lrc` …）。于是每点一次「生成歌词」就多一份残留，
-     * 而且这些残留会被「台本检测」当成本子读回去，歌词匹配也会因「同目录多份同名」而
-     * 拒配（粉丝反馈：多个重复名时读不到歌词）。先查后写，存在就复用，从根上不再产生带序号的垃圾。
-     */
-    private fun findChildByName(
-        context: Context,
-        tree: Uri,
-        parentDocId: String,
-        name: String
-    ): Uri? {
-        return try {
-            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentDocId)
-            context.contentResolver.query(
-                childrenUri,
-                arrayOf(
-                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                    DocumentsContract.Document.COLUMN_DISPLAY_NAME
-                ),
-                null, null, null
-            )?.use { c ->
-                while (c.moveToNext()) {
-                    val dn = c.getString(1)
-                    if (dn != null && dn.equals(name, ignoreCase = true)) {
-                        return DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0))
-                    }
-                }
-                null
-            }
-        } catch (e: Exception) {
-            PlaybackLog.log("asr findChild $name THREW: ${e.message}")
-            null
-        }
-    }
-
-    /** 识别开始前创建 lrc 目标：SAF 同目录优先（自动入歌词库），兜底应用私有目录。 */
-    /**
-     * 决定歌词写到哪（3.0.8 起支持自定义文件名后缀）。
-     *
-     * @param nameSuffix 文件名后缀，默认空 → `歌名.lrc`；导出译文时传 `".双语"` → `歌名.双语.lrc`。
-     *   复用同一套 SAF 目录查找/复用逻辑，避免两处实现走样（粉丝反馈的 `lrc(1)/(2)` 重复建文件
-     *   问题就是「另写一套」导致的）。
-     */
-    private fun createLrcTarget(
-        context: Context,
-        audioUri: Uri,
-        treeUris: List<Uri>,
-        nameSuffix: String = ""
-    ): LrcTarget {
-        val docId = try {
-            DocumentsContract.getDocumentId(audioUri)
-        } catch (e: Exception) {
-            PlaybackLog.log("asr lrc target: getDocumentId failed ${e.message}")
-            null
-        }
-        val stem = (docId ?: audioUri.lastPathSegment ?: "lyrics")
-            .substringAfterLast('/').substringBeforeLast('.')
-        if (docId != null) {
-            for (tree in treeUris) {
-                try {
-                    val treeDocId = DocumentsContract.getTreeDocumentId(tree)
-                    if (docId != treeDocId && !docId.startsWith("$treeDocId/")) continue
-                    val parentDocId = if (docId.contains('/')) {
-                        docId.substringBeforeLast('/')
-                    } else treeDocId
-                    val parentUri = DocumentsContract.buildDocumentUriUsingTree(tree, parentDocId)
-                    val lrcName = "$stem$nameSuffix.lrc"
-                    // 2.14：先查同名是否已存在——存在就复用（覆写），绝不新建带序号的副本。
-                    // 这是「重复点生成歌词产生 lrc(1)/(2)/(3)」的直接修复点。
-                    val existing = findChildByName(context, tree, parentDocId, lrcName)
-                    if (existing != null) {
-                        val ok = try {
-                            context.contentResolver.openOutputStream(existing)?.use {
-                                it.write(" ".toByteArray())
-                            } != null
-                        } catch (e: Exception) {
-                            false
-                        }
-                        if (ok) {
-                            PlaybackLog.log("asr lrc target reuse existing $lrcName")
-                            return LrcTarget(existing, null, "音频同目录 $lrcName")
-                        }
-                        PlaybackLog.log("asr lrc target: existing $lrcName not writable")
-                    }
-                    val lrcUri = DocumentsContract.createDocument(
-                        context.contentResolver, parentUri, "text/plain", lrcName
-                    )
-                    if (lrcUri != null) {
-                        // 创建后立刻试写一次：确认可写，不可写走兜底
-                        context.contentResolver.openOutputStream(lrcUri)?.use {
-                            it.write(" ".toByteArray())
-                        }
-                        PlaybackLog.log("asr lrc target OK (SAF) $lrcName")
-                        return LrcTarget(lrcUri, null, "音频同目录 $lrcName")
-                    }
-                    PlaybackLog.log("asr lrc target: createDocument null")
-                } catch (e: Exception) {
-                    PlaybackLog.log("asr lrc target THREW: ${e.message}")
-                }
-            }
-        } else {
-            PlaybackLog.log("asr lrc target: non-document uri -> internal")
-        }
-        val fb = internalLrcTarget(context, audioUri, nameSuffix)
-        PlaybackLog.log("asr lrc target fallback -> ${fb.desc}")
-        return fb
-    }
-
-    private fun writeLrc(context: Context, target: LrcTarget, content: String): Boolean {
-        return try {
-            if (target.safUri != null) {
-                context.contentResolver.openOutputStream(target.safUri)?.use {
-                    it.write(content.toByteArray(Charsets.UTF_8))
-                } != null
-            } else {
-                target.file?.writeText(content)
-                true
-            }
-        } catch (e: Exception) {
-            PlaybackLog.log("asr writeLrc THREW: ${e.message}")
-            false
-        }
-    }
-
-    private fun describeTarget(context: Context, audioUri: Uri, target: LrcTarget): String = target.desc
+    // ---------- LRC 序列化 ----------
 
     private fun buildLrc(lines: List<LrcLine>): String {
         val sb = StringBuilder()
@@ -1294,42 +1155,32 @@ object SpeechRecManager {
         content: String,
         nameSuffix: String = ""
     ): String? {
-        val target = createLrcTarget(context, audioUri, treeUris, nameSuffix)
-        return if (writeLrc(context, target, content)) target.desc else null
+        if (content.isBlank()) return null
+        return try {
+            val store = LyricStore(context, audioUri, treeUris)
+            store.migrateIfNeeded()
+            val bytes = content.toByteArray()
+            if (nameSuffix.isEmpty() && store.plan(null).conflict == null) store.publish(bytes).description
+            else store.copy(bytes, nameSuffix)
+        } catch (e: Exception) {
+            PlaybackLog.log("lrc export failed: ${e.message}")
+            null
+        }
     }
 
-    /**
-     * 把应用内兜底的识别歌词（filesDir/asr_lrc 目录里的 .lrc）补写到音频同目录。
-     *
-     * 2.0 及更早：选文件夹时只申请了读权限，识别出的 .lrc 只能存应用内（所有机型都一样）。
-     * 2.1 修好了选文件夹的写权限申请；用户重选一次文件夹后，这些已识别好的歌词会自动
-     * 补写回音乐文件夹（不必重新识别），成功后删掉应用内副本。
-     * @return 成功补写的文件数
-     */
+    /** 仅补写 URI 对应的正式稿。草稿、备份、同名歧义及已有外置歌词均跳过。 */
     fun flushInternalLrc(context: Context, songs: List<Song>, treeUris: List<Uri>): Int {
-        val files = File(context.filesDir, "asr_lrc")
-            .listFiles { f -> f.isFile && f.name.endsWith(".lrc", ignoreCase = true) }
-            ?: return 0
-        if (files.isEmpty()) return 0
-        var ok = 0
-        for (f in files) {
-            val stem = f.name.substringBeforeLast('.')
-            val song = songs.firstOrNull { it.fileStem.equals(stem, ignoreCase = true) }
-                ?: continue
+        if (!File(context.filesDir, "asr_lrc").isDirectory) return 0
+        return songs.distinctBy { it.uri }.count { song ->
             try {
-                val target = createLrcTarget(context, song.uri, treeUris)
-                if (target.safUri == null) continue   // 还是没有写权限：留到下次
-                if (writeLrc(context, target, f.readText())) {
-                    f.delete()
-                    ok++
-                    PlaybackLog.log("asr lrc flushed -> ${target.desc}")
-                }
+                val store = LyricStore(context, song.uri, treeUris, song)
+                store.migrateIfNeeded(songs)
+                store.flush()
             } catch (e: Exception) {
-                PlaybackLog.log("asr lrc flush THREW: ${e.message}")
+                PlaybackLog.log("asr lrc flush failed: ${e.message}")
+                false
             }
         }
-        if (ok > 0) PlaybackLog.log("asr lrc flush done: $ok file(s)")
-        return ok
     }
 }
 

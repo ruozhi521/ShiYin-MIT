@@ -27,7 +27,11 @@ data class Song(
      * ⚠️ 默认值 0 是刻意保留的：Song 有 50+ 处构造点，全部补参数不现实，
      * 也不该为了排序改播放器的其他代码。
      */
-    val lastModified: Long = 0L
+    val lastModified: Long = 0L,
+    /** 区分真实歌手和展示用的文件夹名。 */
+    val artistFromFolder: Boolean = false,
+    /** 扫描 m4s 时已取得的轨道信息。 */
+    val hasVideo: Boolean? = null
 )
 
 /** 一个歌词文件引用（播放时再读取内容）。 */

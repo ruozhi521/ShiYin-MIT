@@ -300,7 +300,7 @@ object LocalMtEngine : TranslationEngine {
             val lineT0 = System.currentTimeMillis()
             if (raw.isNotEmpty()) {
                 zh = try {
-                    MarianMtEngine.translate(raw, beams)
+                    LocalMtPhrases.lookup(raw) ?: MarianMtEngine.translate(raw, beams)
                 } catch (t: Throwable) {
                     if (firstError == null) firstError = t.javaClass.simpleName + ": " + t.message
                     ""

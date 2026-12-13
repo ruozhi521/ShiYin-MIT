@@ -6,7 +6,7 @@ import java.io.InputStream
 import java.nio.charset.Charset
 
 /**
- * 解析 MP3 ID3v2 标签中的内嵌歌词：
+ * 解析 ID3v2、FLAC、Ogg 和 M4A/MP4 中的内嵌歌词。ID3v2 支持：
  * - USLT（未同步歌词）：纯文本，无时间戳 → 行 startMs = -1（静态展示，不可跳转）
  * - SYLT（同步歌词）：带毫秒时间戳 → 转为可跳转的 SubtitleLine
  * 解析失败或没有歌词时返回 null（调用方走外部 .lrc/.vtt）。
@@ -269,7 +269,7 @@ object Id3LyricsParser {
         return data.copyOfRange(off, off + dataLen.toInt())
     }
 
-    /** 只读文件头部：ID3v2 标签位于文件最前，无需读取整个音频文件。 */
+    /** 按文件签名分派，保留已读的文件头供容器解析器使用。 */
     internal fun parseStream(input: InputStream, report: (String) -> Unit = {}): List<SubtitleLine>? {
         val header = ByteArray(10)
         if (!readFully(input, header)) return null
@@ -277,10 +277,7 @@ object Id3LyricsParser {
             header[1] != 'D'.code.toByte() ||
             header[2] != '3'.code.toByte()
         ) {
-            val magic = header.copyOfRange(0, 4).toString(Charsets.ISO_8859_1)
-            val container = when { magic == "fLaC" -> "FLAC"; magic == "OggS" -> "Ogg"; magic == "RIFF" -> "RIFF"; String(header, 4, 4, Charsets.ISO_8859_1) == "ftyp" -> "MP4"; else -> "unknown" }
-            report("container=$container: no leading ID3 tag")
-            return null
+            return ContainerLyrics.parse(input, header, report)
         }
         val major = header[3].toInt() and 0xFF
         // 3.1.5：补上 v2.2。
@@ -348,7 +345,7 @@ object Id3LyricsParser {
         var read = 0
         while (read < buf.size) {
             val n = input.read(buf, read, buf.size - read)
-            if (n < 0) return false
+            if (n <= 0) return false
             read += n
         }
         return true
@@ -358,7 +355,7 @@ object Id3LyricsParser {
         var read = 0
         while (read < buf.size) {
             val n = input.read(buf, read, buf.size - read)
-            if (n < 0) break
+            if (n <= 0) break
             read += n
         }
         return read

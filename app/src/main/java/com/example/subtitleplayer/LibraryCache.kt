@@ -5,7 +5,24 @@ import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
+
+/** 空字符串表示已确认无标签。读取出错不写记录，未知大小或时间也不能复用。 */
+internal data class RawTags(
+    val size: Long, val modified: Long, val ext: String,
+    val title: String, val artist: String,
+    val audio: Boolean? = null, val video: Boolean? = null
+) {
+    fun matches(bytes: Long, time: Long, extension: String): Boolean =
+        bytes > 0 && time > 0 && size == bytes && modified == time && ext == extension &&
+            (ext != "m4s" || (audio != null && video != null))
+}
 
 /**
  * 把扫描结果缓存到应用私有目录，供「关闭启动时自动扫描」时秒开。
@@ -14,6 +31,89 @@ import java.util.Locale
 object LibraryCache {
 
     private const val FILE_NAME = "library.json"
+    private const val TAGS = "scan_tags.json"
+    private val writer = Executors.newSingleThreadExecutor()
+    private val epoch = AtomicLong()
+    internal val generation: Long get() = epoch.get()
+
+    /** 与保存排在同一队列，立即使先前的后台任务失效。 */
+    fun clearAsync(context: Context) {
+        val app = context.applicationContext
+        epoch.incrementAndGet()
+        writer.execute {
+            for (name in listOf(FILE_NAME, TAGS)) {
+                val file = File(app.filesDir, name)
+                if (file.exists() && !file.delete()) PlaybackLog.log("cache clear failed: $name")
+            }
+        }
+    }
+
+    private fun replaceFile(file: File, json: String) {
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        try {
+            java.io.FileOutputStream(tmp).use { out ->
+                out.write(json.toByteArray(Charsets.UTF_8))
+                out.fd.sync()
+            }
+            // Windows 上 File.renameTo 无法覆盖已有文件，会导致后续每次扫描都读到第一份快照。
+            try {
+                Files.move(tmp.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(tmp.toPath(), file.toPath(), REPLACE_EXISTING)
+            }
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    /** 仅在扫描线程调用。与曲库快照分开，以便只读缓存启动时跳过整张标签表。 */
+    internal fun loadTags(context: Context): Map<String, RawTags> =
+        writer.submit<Map<String, RawTags>> { readTags(File(context.filesDir, TAGS)) }.get()
+
+    private fun readTags(file: File): MutableMap<String, RawTags> {
+        val map = HashMap<String, RawTags>()
+        if (!file.exists()) return map
+        try {
+            val json = JSONObject(file.readText())
+            json.keys().forEach { key ->
+                val o = json.getJSONObject(key)
+                map[key] = RawTags(
+                    o.getLong("size"), o.getLong("modified"), o.getString("ext"),
+                    o.getString("title"), o.getString("artist"),
+                    if (o.has("audio")) o.getBoolean("audio") else null,
+                    if (o.has("video")) o.getBoolean("video") else null
+                )
+            }
+        } catch (_: Exception) {
+            map.clear()
+        }
+        return map
+    }
+
+    internal fun saveTags(
+        context: Context, token: Long, entries: Map<String, RawTags?>, replace: Boolean
+    ) {
+        val app = context.applicationContext
+        writer.execute {
+            if (generation != token) return@execute
+            try {
+                val file = File(app.filesDir, TAGS)
+                val tags = if (replace) HashMap<String, RawTags>() else readTags(file)
+                for ((key, value) in entries) {
+                    if (value == null) tags.remove(key) else tags[key] = value
+                }
+                val json = JSONObject()
+                for ((key, t) in tags) {
+                    json.put(key, JSONObject().put("size", t.size).put("modified", t.modified)
+                        .put("ext", t.ext).put("title", t.title).put("artist", t.artist)
+                        .put("audio", t.audio).put("video", t.video))
+                }
+                replaceFile(file, json.toString())
+            } catch (e: Exception) {
+                PlaybackLog.log("tag cache save failed: ${e.javaClass.simpleName}")
+            }
+        }
+    }
 
     /** 从 SAF 文档 uri 提取文件名（去扩展名），用于乱码标题回退。 */
     private fun stemFromUri(uriStr: String): String {
@@ -26,7 +126,25 @@ object LibraryCache {
         return stemOf(decoded)
     }
 
+    private fun rootKey(context: Context): String {
+        val prefs = context.getSharedPreferences("player", Context.MODE_PRIVATE)
+        return prefs.getString("tree_uris", null) ?: prefs.getString("tree_uri", "").orEmpty()
+    }
+
+    /** 调用方提交不可变快照。JSON、同步刷盘和收录时间更新均按提交顺序在后台执行。 */
     fun save(context: Context, lib: MusicLibrary) {
+        val app = context.applicationContext
+        val roots = rootKey(app)
+        val token = generation
+        val now = System.currentTimeMillis()
+        writer.execute {
+            if (token != generation || roots != rootKey(app)) return@execute
+            writeLibrary(app, lib, roots)
+            AddedTimeStore.markSeen(app, lib.allSongs.map { it.uri.toString() }, now)
+        }
+    }
+
+    private fun writeLibrary(context: Context, lib: MusicLibrary, roots: String) {
         val t0 = System.currentTimeMillis()
         try {
             val songs = JSONArray()
@@ -37,6 +155,8 @@ object LibraryCache {
                         .put("uri", s.uri.toString())
                         .put("folder", s.folder)
                         .put("artist", s.artist)
+                        .put("artistFromFolder", s.artistFromFolder)
+                        .put("hasVideo", s.hasVideo)
                         .put("fileStem", s.fileStem)
                         .put("size", s.size)
                         // 3.0.6：修改时间要随缓存持久化，否则重启后「按修改时间排序」全变 0 失效
@@ -53,6 +173,7 @@ object LibraryCache {
                 )
             }
             val root = JSONObject()
+                .put("roots", roots)
                 .put("songs", songs)
                 .put("lyrics", lyrics)
             // 3.1：把**歌单顺序**也存下来。
@@ -89,19 +210,9 @@ object LibraryCache {
             // **长度为 0 的文件**（内容还在页缓存里没落盘，但目录项已改名）。
             // 那种情况比半截 JSON 更难查 —— 文件存在、大小为 0、解析失败。
             val f = File(context.filesDir, FILE_NAME)
-            val tmp = File(f.parentFile, FILE_NAME + ".tmp")
             val json = root.toString()
             val tBuild = System.currentTimeMillis() - t0
-            java.io.FileOutputStream(tmp).use { out ->
-                out.write(json.toByteArray(Charsets.UTF_8))
-                out.flush()
-                out.fd.sync()
-            }
-            if (!tmp.renameTo(f)) {
-                // rename 失败（极少数文件系统）：退回直接覆盖，并清掉 tmp
-                f.writeText(json)
-                tmp.delete()
-            }
+            replaceFile(f, json)
             PlaybackLog.log(
                 "cache saved: build=${tBuild}ms total=${System.currentTimeMillis() - t0}ms " +
                     "songs=${lib.allSongs.size} bytes=${json.length}"
@@ -113,6 +224,12 @@ object LibraryCache {
     }
 
     fun load(context: Context): MusicLibrary? {
+        val token = generation
+        return writer.submit<MusicLibrary?> { readLibrary(context) }.get()
+            .takeIf { token == generation }
+    }
+
+    private fun readLibrary(context: Context): MusicLibrary? {
         return try {
             val t0 = System.currentTimeMillis()
             val file = File(context.filesDir, FILE_NAME)
@@ -126,6 +243,7 @@ object LibraryCache {
             val text = file.readText()
             val tRead = System.currentTimeMillis() - t0
             val root = JSONObject(text)
+            if (root.has("roots") && root.getString("roots") != rootKey(context)) return null
             val tJson = System.currentTimeMillis() - t0
 
             val songsArr = root.optJSONArray("songs") ?: return null
@@ -144,7 +262,10 @@ object LibraryCache {
                         // 旧缓存无 size 字段 → 0：单曲封面 key 退回纯文件名（与旧版兼容）
                         o.optLong("size", 0L),
                         // 旧缓存无 lastModified → 0：按修改时间排序时排最后，不乱序
-                        o.optLong("lastModified", 0L)
+                        o.optLong("lastModified", 0L),
+                        o.optBoolean("artistFromFolder",
+                            o.optString("artist") == o.getString("folder").substringAfterLast('/')),
+                        if (o.has("hasVideo")) o.getBoolean("hasVideo") else null
                     )
                 )
             }

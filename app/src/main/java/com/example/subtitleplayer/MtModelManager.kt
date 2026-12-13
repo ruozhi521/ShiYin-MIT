@@ -55,7 +55,7 @@ object MtModelManager {
      * 注：v4 是第一个对外版本（3.0 尚未推送，线上市面 2.16 无离线翻译功能），
      * 故当前不存在需要迁移的老设备；本机制是为 v5/v6 预留。
      */
-    private const val MODEL_VERSION = "v4"
+    internal const val MODEL_VERSION = "v4"
 
     /** 记录已下载模型版本的标记文件（内容即 [MODEL_VERSION]）。 */
     private const val VERSION_FILE = "model_version.txt"

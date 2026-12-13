@@ -1,5 +1,9 @@
 package com.example.subtitleplayer
 
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -8,9 +12,7 @@ import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
 
 /**
- * 搜索结果列表：上半部分为匹配的歌单（item_playlist），
- * 下半部分为匹配的歌曲——按文件夹分组（分组头 item_search_group + 歌曲 item_song），
- * 点击分组头可折叠/展开该文件夹的歌曲。
+ * 完整命中在前，同档内先歌单后歌曲。只合并连续的同目录歌曲，确保显示顺序与播放队列一致。
  */
 class SearchAdapter(
     private val hasLyric: (Song) -> Boolean,
@@ -20,11 +22,9 @@ class SearchAdapter(
     private val onSongLongClick: ((Song) -> Unit)? = null
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
-    private class SongGroup(val folder: String, val songs: List<Song>)
-
     private sealed class Item {
         class PlaylistItem(val index: Int) : Item()
-        class GroupHeader(val groupIndex: Int) : Item()
+        class GroupHeader(val first: Int, val count: Int) : Item()
         class SongItem(val globalIndex: Int) : Item()
     }
 
@@ -36,8 +36,9 @@ class SearchAdapter(
 
     private var playlists: List<Playlist> = emptyList()
     private var allSongs: List<Song> = emptyList()
-    private var groups: List<SongGroup> = emptyList()
-    private val collapsed = HashSet<String>()
+    private var exactPlaylistCount = 0
+    private var exactSongCount = 0
+    private val collapsed = HashSet<Int>()
     private var items: List<Item> = emptyList()
     private var uiSizeSp = 15f
 
@@ -57,10 +58,16 @@ class SearchAdapter(
     }
 
 
-    fun submit(pl: List<Playlist>, sg: List<Song>) {
+    fun submit(
+        pl: List<Playlist>,
+        sg: List<Song>,
+        exactPlaylists: Int = pl.size,
+        exactSongs: Int = sg.size
+    ) {
         playlists = pl
         allSongs = sg
-        groups = sg.groupBy { it.folder }.map { (folder, songs) -> SongGroup(folder, songs) }
+        exactPlaylistCount = exactPlaylists
+        exactSongCount = exactSongs
         collapsed.clear()
         rebuildItems()
     }
@@ -72,15 +79,26 @@ class SearchAdapter(
 
     private fun rebuildItems() {
         val list = ArrayList<Item>()
-        playlists.indices.forEach { list.add(Item.PlaylistItem(it)) }
-        groups.forEachIndexed { gi, g ->
-            list.add(Item.GroupHeader(gi))
-            if (!collapsed.contains(g.folder)) {
-                g.songs.forEach { song ->
-                    val idx = allSongs.indexOf(song)
-                    if (idx >= 0) list.add(Item.SongItem(idx))
+        fun addSongs(from: Int, until: Int) {
+            var first = from
+            while (first < until) {
+                val folder = allSongs[first].folder
+                var end = first + 1
+                while (end < until && allSongs[end].folder == folder) end++
+                list.add(Item.GroupHeader(first, end - first))
+                if (first !in collapsed) {
+                    for (index in first until end) list.add(Item.SongItem(index))
                 }
+                first = end
             }
+        }
+        for (i in 0 until exactPlaylistCount) list.add(Item.PlaylistItem(i))
+        if (exactPlaylistCount < playlists.size) {
+            addSongs(0, exactSongCount)
+            for (i in exactPlaylistCount until playlists.size) list.add(Item.PlaylistItem(i))
+            addSongs(exactSongCount, allSongs.size)
+        } else {
+            addSongs(0, allSongs.size)
         }
         items = list
         notifyDataSetChanged()
@@ -116,14 +134,12 @@ class SearchAdapter(
                 h.itemView.setOnClickListener { onPlaylistClick(item.index) }
             }
             is Item.GroupHeader -> {
-                val g = groups[item.groupIndex]
                 val h = holder as GroupHeaderHolder
-                h.name.text = g.folder
-                h.count.text = holder.itemView.context.getString(R.string.songs_count, g.songs.size)
-                h.arrow.text = if (collapsed.contains(g.folder)) "\u25B8" else "\u25BE"
+                h.name.text = allSongs[item.first].folder
+                h.count.text = holder.itemView.context.getString(R.string.songs_count, item.count)
+                h.arrow.text = if (item.first in collapsed) "\u25B8" else "\u25BE"
                 h.itemView.setOnClickListener {
-                    if (collapsed.contains(g.folder)) collapsed.remove(g.folder)
-                    else collapsed.add(g.folder)
+                    if (!collapsed.add(item.first)) collapsed.remove(item.first)
                     rebuildItems()
                 }
             }
@@ -132,12 +148,13 @@ class SearchAdapter(
                 val h = holder as SongHolder
                 applyCoverScale(h.cover, coverFullImage)
                 h.index.text = (item.globalIndex + 1).toString()
-                h.title.text = song.title
+                h.title.text = songLabel(song, h.itemView.context.getColor(R.color.text_hint))
                 h.title.setTextSize(uiSizeSp)
                 h.lyricMark.visibility = if (hasLyric(song)) View.VISIBLE else View.GONE
                 h.cover.setImageResource(R.drawable.ic_music_tinted)
+                h.boundSong = song
                 CoverLoader.load(h.itemView.context, song.uri, 64, folder = song.folder, songSize = song.size) { bmp ->
-                    if (bmp != null && h.bindingAdapterPosition == position) {
+                    if (bmp != null && h.boundSong === song && h.bindingAdapterPosition == position) {
                         h.cover.setImageBitmap(bmp)
                     }
                 }
@@ -148,6 +165,20 @@ class SearchAdapter(
                     onSongLongClick != null
                 }
             }
+        }
+    }
+
+    private fun songLabel(song: Song, detailColor: Int): CharSequence {
+        val file = LibrarySearch.fileName(song)
+        val detail = listOf(song.artist, file).filter { it.isNotBlank() && it != song.title }
+            .joinToString(" · ")
+        if (detail.isEmpty()) return song.title
+        return SpannableStringBuilder(song.title).apply {
+            append('\n')
+            val start = length
+            append(detail)
+            setSpan(RelativeSizeSpan(0.85f), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            setSpan(ForegroundColorSpan(detailColor), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
     }
 
@@ -163,8 +194,9 @@ class SearchAdapter(
     }
 
     class SongHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
+        var boundSong: Song? = null
         val index: TextView = itemView.findViewById(R.id.txtSongIndex)
-        val title: TextView = itemView.findViewById(R.id.txtSongTitle)
+        val title: TextView = itemView.findViewById<TextView>(R.id.txtSongTitle).apply { maxLines = 3 }
         val lyricMark: TextView = itemView.findViewById(R.id.txtHasLyric)
         val cover: ImageView = itemView.findViewById(R.id.imgCover)
     }

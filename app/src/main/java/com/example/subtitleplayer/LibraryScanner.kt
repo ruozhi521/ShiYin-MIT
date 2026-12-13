@@ -2,8 +2,6 @@ package com.example.subtitleplayer
 
 import android.content.ContentResolver
 import android.content.Context
-import android.media.MediaExtractor
-import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.DocumentsContract
@@ -63,269 +61,262 @@ class LibraryScanner(
      */
     private val imageExts = setOf("jpg", "jpeg", "png", "webp", "bmp", "gif", "heic", "heif")
 
-    /**
-     * 每个文件夹里收集到的图片候选（3.0.6）：folder -> [(文件名小写, uri)]。
-     * 扫描结束后由 [pickFolderCovers] 每个文件夹挑一张。
-     */
-    private val coverCandidates = mutableMapOf<String, MutableList<Pair<String, Uri>>>()
+    private data class Audio(
+        val uri: Uri, val stem: String, val ext: String, val folder: String,
+        val size: Long, val modified: Long, var entryTitle: String? = null
+    )
 
-    fun scan(treeUri: Uri): MusicLibrary {
-        val rootId = DocumentsContract.getTreeDocumentId(treeUri)
-        val folderSongs = mutableMapOf<String, MutableList<Song>>()
-        val lyrics = mutableMapOf<String, LyricRef>()
-        val all = mutableListOf<Song>()
-        scanDir(treeUri, rootId, null, folderSongs, lyrics, all, useFileNameTitle())
+    private data class Root(
+        val label: String,
+        val files: MutableList<Audio> = ArrayList(),
+        val lyrics: MutableMap<String, LyricRef> = LinkedHashMap(),
+        val images: MutableMap<String, MutableList<Pair<String, Uri>>> = LinkedHashMap()
+    )
 
-        val playlists = folderSongs.map { (name, songs) ->
-            Playlist(name, NameOrder.sortedByNames(songs) { it.title })
-        }.let { NameOrder.sortedByNames(it) { p -> p.name } }
+    internal class IncompleteDirectory : java.io.IOException("SAF directory still loading")
 
-        return MusicLibrary(
-            playlists = playlists,
-            allSongs = NameOrder.sortedByNames(all) { it.title },
-            lyrics = lyrics,
-            // 3.0.6：文件夹里的图片当封面（不限制文件名/格式）
-            folderCovers = pickFolderCovers(folderSongs.keys)
-        )
-    }
+    internal var forceRebuild = false
+    internal var onPreview: ((MusicLibrary) -> Unit)? = null
+    internal var onTags: ((done: Int, total: Int, hits: Int, errors: Int) -> Unit)? = null
+    internal var isCurrent: () -> Boolean = { true }
+    internal var errors = 0
+        private set
+    private var discovered = 0
+    private var coverCandidates = mutableMapOf<String, MutableList<Pair<String, Uri>>>()
 
-    /**
-     * 只扫描一个子文件夹（含其子目录），用于歌词识别后的局部刷新（2.0）。
-     * folderName 必须与该文件夹在现有曲库中的歌单名一致（含多根前缀），
-     * 否则歌单归类会与整体扫描结果不一致。
-     */
-    fun scanFolder(
-        treeUri: Uri,
-        folderDocId: String,
-        folderName: String
-    ): Pair<List<Song>, Map<String, LyricRef>> {
-        val folderSongs = mutableMapOf<String, MutableList<Song>>()
-        val lyrics = mutableMapOf<String, LyricRef>()
-        val all = mutableListOf<Song>()
-        scanDir(treeUri, folderDocId, folderName, folderSongs, lyrics, all, useFileNameTitle())
-        return all to lyrics
-    }
+    fun scan(treeUri: Uri): MusicLibrary = scanAll(listOf(treeUri))
 
-    /**
-     * 只扫**一个**根，返回其结果（相对路径未消歧）。
-     * 供增量添加文件夹使用（2.13）：与 [scanAll] 的「第一遍」完全一致，
-     * 这样调用方可以把它当成「给 scanAll 多传一个根」来合并。
-     */
-    fun scanOneRoot(root: Uri): RootScan {
-        // scanAll 会复用同一个 scanner；相对路径候选必须按根隔离，不能带入上一个根的图片。
-        coverCandidates.clear()
-        val songs = mutableListOf<Song>()
-        val lyrics = mutableMapOf<String, LyricRef>()
-        val folderSongs = mutableMapOf<String, MutableList<Song>>()
-        scanDir(
-            root, DocumentsContract.getTreeDocumentId(root), null,
-            folderSongs, lyrics, songs, useFileNameTitle()
-        )
-        return RootScan(
-            rootDisplayName(root), songs, lyrics,
-            // 3.0.6：多根合并时封面也要跟着走
-            pickFolderCovers(folderSongs.keys)
-        )
-    }
-
-    /**
-     * 多根目录合并扫描：逐根独立扫描后统一命名合并。
-     * 命名规则：相对路径只在单个根出现 → 直接用原名（观感干净）；
-     * 跨根同名子文件夹 → 各自加根前缀消歧（如「根A/周杰伦」「根B/周杰伦」）。
-     * song.folder 与歌词 key 一律用最终名——findLyric 按 folder 精确匹配，
-     * 两者必须一致（旧实现歌单名带前缀而 Song.folder 不带，多根时歌词全部失配）。
-     */
     fun scanAll(roots: List<Uri>): MusicLibrary {
         if (roots.isEmpty()) return MusicLibrary(emptyList(), emptyList(), emptyMap())
-        if (roots.size == 1) return scan(roots[0])
-        return mergeRootScans(roots.map { scanOneRoot(it) })
+        val scans = collect(roots.distinct(), null, null, true)
+        return mergeRootScans(scans)
     }
 
-    /** 多根时歌单前缀：取 SAF 根文档名（如 primary:Download 末段），失败回退 "根i"。 */
-    private fun rootDisplayName(root: Uri): String {
-        val leaf = root.lastPathSegment ?: return "根"
-        return leaf.substringAfterLast(':').ifBlank { "根" }
+    fun scanOneRoot(root: Uri): RootScan =
+        collect(listOf(root), null, null, false).single()
+
+    fun scanFolder(
+        treeUri: Uri, folderDocId: String, folderName: String
+    ): Pair<List<Song>, Map<String, LyricRef>> {
+        val scan = collect(listOf(treeUri), folderDocId, folderName, false).single()
+        return scan.songs to scan.lyrics
     }
 
+    private fun checkCurrent() {
+        if (!isCurrent()) throw java.util.concurrent.CancellationException()
+    }
+
+    private fun collect(
+        trees: List<Uri>, docId: String?, folder: String?, full: Boolean
+    ): List<RootScan> {
+        val start = android.os.SystemClock.elapsedRealtime()
+        val token = LibraryCache.generation
+        discovered = 0
+        scannedFolders = 0
+        errors = 0
+        val useFileName = context.getSharedPreferences("player", Context.MODE_PRIVATE)
+            .getBoolean("title_from_filename", false)
+        val roots = trees.map { tree ->
+            val root = Root(tree.lastPathSegment?.substringAfterLast(':').orEmpty().ifBlank { "根" })
+            scanDir(tree, docId ?: DocumentsContract.getTreeDocumentId(tree), folder, root, HashSet())
+            root
+        }
+        onProgress?.invoke(scannedFolders, discovered)
+        checkCurrent()
+        val listed = android.os.SystemClock.elapsedRealtime()
+        val old = if (forceRebuild && full) emptyMap() else LibraryCache.loadTags(context)
+        val results = HashMap<String, RawTags?>()
+        val pending = ArrayList<Audio>()
+        val seen = HashSet<String>()
+        for (root in roots) for (file in root.files) {
+            val key = file.uri.toString()
+            if (!seen.add(key)) continue
+            val tag = old[key]
+            if (!forceRebuild && tag != null && tag.matches(file.size, file.modified, file.ext)) {
+                results[key] = tag
+            } else pending.add(file)
+        }
+        val hits = results.size
+        val total = seen.size
+        val ready = android.os.SystemClock.elapsedRealtime()
+        onTags?.invoke(hits, total, hits, 0)
+        // 预览不触发拼音初始化，不写盘。m4s 须等同一目录所有候选的轨道都确定。
+        if (full && pending.isNotEmpty() && onPreview != null) {
+            val preview = roots.map { render(it, results, useFileName, preview = true) }
+            if (preview.any { it.songs.isNotEmpty() }) {
+                onPreview?.invoke(mergeRoots(preview, sort = false))
+            }
+        }
+
+        // 只有三个工作线程，按完成顺序消费，队列中最多保留六个任务。
+        val service = java.util.concurrent.ExecutorCompletionService<Pair<Audio, RawTags?>>(workers)
+        var next = 0
+        var completed = 0
+        var empty = 0
+        while (completed < pending.size) {
+            checkCurrent()
+            while (next < pending.size && next - completed < 6) {
+                val file = pending[next++]
+                service.submit(java.util.concurrent.Callable {
+                    checkCurrent()
+                    file to try {
+                        readTags(file)
+                    } catch (_: Exception) {
+                        null
+                    }
+                })
+            }
+            val (file, tag) = service.take().get()
+            results[file.uri.toString()] = tag
+            if (tag == null) errors++ else if (tag.title.isBlank() && tag.artist.isBlank()) empty++
+            completed++
+            onTags?.invoke(hits + completed, total, hits, errors)
+        }
+        checkCurrent()
+        val scans = roots.map { render(it, results, useFileName, preview = false) }
+        if (pending.isNotEmpty() || (full && (old.size != total || forceRebuild))) {
+            // 失败与缺少文件属性的条目都要移除，尤其是强制重读同大小、同时间的文件失败时。
+            for ((key, t) in results) {
+                if (t != null && (t.size <= 0 || t.modified <= 0)) results[key] = null
+            }
+            checkCurrent()
+            LibraryCache.saveTags(context, token, results, replace = full)
+        }
+        PlaybackLog.log(
+            "scan: folders=$scannedFolders files=$total hits=$hits reads=$completed empty=$empty " +
+                "errors=$errors list=${listed - start}ms lookup=${ready - listed}ms " +
+                "tags=${android.os.SystemClock.elapsedRealtime() - ready}ms force=$forceRebuild"
+        )
+        return scans
+    }
+
+    private fun render(
+        root: Root, tags: Map<String, RawTags?>, useFileName: Boolean, preview: Boolean
+    ): RootScan {
+        val audioOnly = HashSet<String>()
+        val waiting = HashSet<String>()
+        for (f in root.files) {
+            if (f.ext != "m4s") continue
+            val t = tags[f.uri.toString()]
+            if (preview && t == null) waiting.add(f.folder)
+            if (t?.audio == true && t.video == false) audioOnly.add(f.folder)
+        }
+        val songs = root.files.mapNotNull { f ->
+            val t = tags[f.uri.toString()]
+            if (f.ext == "m4s") {
+                if (f.folder in waiting || t?.audio == false) return@mapNotNull null
+                if (f.folder in audioOnly && t?.video != false) return@mapNotNull null
+            }
+            val title = (if (useFileName) null else cleanTag(t?.title)) ?: f.stem
+            val artist = cleanTag(t?.artist)
+            Song(
+                title = if (title.isNotEmpty() && title.all { it in '0'..'9' }) f.entryTitle ?: title else title,
+                uri = f.uri, folder = f.folder, fileStem = f.stem,
+                artist = artist ?: f.folder.substringAfterLast('/'),
+                size = f.size, lastModified = f.modified, artistFromFolder = artist == null,
+                hasVideo = if (f.ext == "m4s") VideoFileRules.resolve(true, t?.video) else null
+            )
+        }
+        coverCandidates = root.images
+        val covers = pickFolderCovers(songs.mapTo(HashSet()) { it.folder })
+        return RootScan(root.label, songs, root.lyrics, covers)
+    }
 
     private fun scanDir(
-        treeUri: Uri,
-        docId: String,
-        folderPath: String?,
-        folderSongs: MutableMap<String, MutableList<Song>>,
-        lyrics: MutableMap<String, LyricRef>,
-        all: MutableList<Song>,
-        useFileNameTitle: Boolean
+        tree: Uri, docId: String, path: String?, root: Root, visited: MutableSet<String>
     ) {
-        // 3.0.4：进度回调（进入每个目录时报告一次）
+        checkCurrent()
+        if (!visited.add(docId)) return
         scannedFolders++
-        onProgress?.invoke(scannedFolders, all.size)
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+        onProgress?.invoke(scannedFolders, discovered)
+        val folder = path ?: DEFAULT_FOLDER
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId)
         val projection = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
             DocumentsContract.Document.COLUMN_MIME_TYPE,
             DocumentsContract.Document.COLUMN_SIZE,
-            // 3.0.6：文件修改时间，供「按修改时间排序」（粉丝：下载新歌后找起来麻烦）
             DocumentsContract.Document.COLUMN_LAST_MODIFIED
         )
-        val subDirs = mutableListOf<Pair<String, String>>()
-        val songsHere = mutableListOf<Song>()
-        // b 站缓存目录的 entry.json 标题（m4s 文件名是数字，用视频标题代替）
-        var dirEntryTitle: String? = null
-        // m4s 先收集后统一处理（视频流/音频流去重，见循环后逻辑）
-        val m4sCandidates = mutableListOf<Quadruple<Uri, String, String, Long>>() // uri, name, folder, size
-        try {
-            resolver.query(childrenUri, projection, null, null, null)?.use { c ->
-                while (c.moveToNext()) {
-                    val id = c.getString(0) ?: continue
-                    val name = c.getString(1) ?: continue
-                    val mime = c.getString(2) ?: ""
-                    // 单曲封面稳定 key 需要文件大小（2.11）；部分 provider 不给 → 0，退回纯文件名 key
-                    val size = c.getLong(3)
-                    // 3.0.6：文件修改时间（部分 provider 不给 → 0，排序时排到最后）
-                    val modified = runCatching { c.getLong(4) }.getOrDefault(0L)
-                    when {
-                        mime == DocumentsContract.Document.MIME_TYPE_DIR -> {
-                            subDirs.add(id to name)
-                        }
-                        name.equals("entry.json", true) -> {
-                            // b 站缓存视频信息：{"title": "...", "page_data": {"part": "分P"}}
-                            dirEntryTitle = readJsonTitle(
-                                DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
-                            )
-                        }
-                        isAudio(mime, name) -> {
-                            val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
-                            val folder = folderPath ?: DEFAULT_FOLDER
-                            if (extOf(name) == "m4s") {
-                                m4sCandidates.add(Quadruple(uri, name, folder, size))
-                            } else {
-                                val (tagTitle, tagArtist) = readTags(uri, name)
-                                // 标题来源：开关开 → 文件名；否则标签标题（乱码兜底文件名）
-                                val displayTitle = if (useFileNameTitle) {
-                                    stemOf(name)
-                                } else {
-                                    tagTitle?.takeIf { it.isNotBlank() } ?: stemOf(name)
-                                }
-                                // folderPath 为相对根目录完整路径（同名子文件夹不再合并）
-                                songsHere.add(
-                                    Song(
-                                        title = displayTitle,
-                                        uri = uri,
-                                        folder = folder,
-                                        artist = tagArtist?.takeIf { it.isNotBlank() }
-                                            ?: folder.substringAfterLast('/'),
-                                        fileStem = stemOf(name),
-                                        size = size,
-                                        lastModified = modified
-                                    )
-                                )
-                            }
-                        }
-                        isLyric(name) -> {
-                            val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
-                            val folder = folderPath ?: DEFAULT_FOLDER
-                            val ref = LyricRef(name, uri, folder)
-                            val stem = stemOf(name)
-                            lyrics["$folder/${lower(stem)}"] = ref
-                            val doubleStem = stemOf(stem)
-                            if (doubleStem != stem) {
-                                lyrics["$folder/${lower(doubleStem)}"] = ref
-                            }
-                        }
-                        // 3.0.6：文件夹里的图片 → 列为封面候选（不限制文件名与格式）
-                        isImage(mime, name) -> {
-                            val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
-                            val folder = folderPath ?: DEFAULT_FOLDER
-                            coverCandidates.getOrPut(folder) { mutableListOf() }
-                                .add(name.lowercase() to uri)
+        val dirs = mutableListOf<Pair<String, String>>()
+        val first = root.files.size
+        var entry: Uri? = null
+        val cursor = resolver.query(children, projection, null, null, null)
+            ?: throw java.io.IOException("SAF query failed")
+        cursor.use { c ->
+            // 云端提供方可能先返回一部分行，甚至空表。整轮作废，不能覆盖上次完整快照。
+            fun requireComplete() {
+                val extras = c.extras
+                if (extras.getBoolean(DocumentsContract.EXTRA_LOADING, false)) throw IncompleteDirectory()
+                if (extras.containsKey(DocumentsContract.EXTRA_ERROR)) throw java.io.IOException("SAF provider error")
+            }
+            requireComplete()
+            while (c.moveToNext()) {
+                val id = c.getString(0) ?: continue
+                val name = c.getString(1) ?: continue
+                val mime = c.getString(2).orEmpty()
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    dirs.add(id to name)
+                    continue
+                }
+                val ext = extOf(name)
+                fun uri() = DocumentsContract.buildDocumentUriUsingTree(tree, id)
+                when {
+                    name.equals("entry.json", true) -> entry = uri()
+                    mime.startsWith("audio/") || ext in audioExts -> {
+                        val size = runCatching { c.getLong(3) }.getOrDefault(0L)
+                        val modified = runCatching { c.getLong(4) }.getOrDefault(0L)
+                        root.files.add(Audio(uri(), stemOf(name), ext, folder, size, modified))
+                        if (++discovered % 64 == 0) {
+                            checkCurrent()
+                            onProgress?.invoke(scannedFolders, discovered)
                         }
                     }
+                    ext in lyricExts -> {
+                        val ref = LyricRef(name, uri(), folder)
+                        val stem = stemOf(name)
+                        root.lyrics["$folder/${lower(stem)}"] = ref
+                        val second = stemOf(stem)
+                        if (second != stem) root.lyrics["$folder/${lower(second)}"] = ref
+                    }
+                    mime.startsWith("image/") || ext in imageExts ->
+                        root.images.getOrPut(folder) { mutableListOf() }.add(name.lowercase() to uri())
                 }
             }
-        } catch (e: Exception) {
-            // 单个文件夹读取失败不影响整体
+            requireComplete()
         }
+        if (first < root.files.size) entry?.let { uri ->
+            val title = readJsonTitle(uri)
+            for (i in first until root.files.size) root.files[i].entryTitle = title
+        }
+        for ((id, name) in dirs) {
+            scanDir(tree, id, if (path == null) name else "$path/$name", root, visited)
+        }
+    }
 
-        // m4s 收录（b 站 DASH 音视频分离）：
-        // 1. 优先纯音频 m4s（audio.m4s，播放最稳、能出声）
-        // 2. 其次含音频轨的 m4s（video.m4s 若含双轨）
-        // 3. 纯视频 m4s（无音频轨）跳过——无声且无时长，收进来只有坏体验
-        val audioOnlyM4s = m4sCandidates.filter {
-            hasAudioTrack(it.first) && !hasVideoTrack(it.first)
+    private fun readTags(file: Audio): RawTags {
+        if (file.ext == "mp3") {
+            val tags = resolver.openInputStream(file.uri)?.use { Id3TagReader.readStream(it) }
+                ?: throw java.io.IOException("SAF open failed")
+            return RawTags(file.size, file.modified, file.ext, tags.first.orEmpty(), tags.second.orEmpty())
         }
-        val pickedM4s =
-            if (audioOnlyM4s.isNotEmpty()) audioOnlyM4s
-            else m4sCandidates.filter { hasAudioTrack(it.first) }
-        for ((uri, name, folder, size) in pickedM4s) {
-            val (tagTitle, tagArtist) = readTags(uri, name)
-            songsHere.add(
-                Song(
-                    title = if (useFileNameTitle) {
-                        stemOf(name)
-                    } else {
-                        tagTitle?.takeIf { it.isNotBlank() } ?: stemOf(name)
-                    },
-                    uri = uri,
-                    folder = folder,
-                    artist = tagArtist?.takeIf { it.isNotBlank() }
-                        ?: folder.substringAfterLast('/'),
-                    fileStem = stemOf(name),
-                    size = size
-                )
+        val r = MediaMetadataRetriever()
+        try {
+            r.setDataSource(context, file.uri)
+            // 一次打开同时拿到 m4s 的音视频轨标记、标题和歌手。
+            val dash = file.ext == "m4s"
+            val audio = if (dash) r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) else null
+            val video = if (dash) r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) else null
+            if (dash && audio == null && video == null) throw java.io.IOException("Unknown tracks")
+            return RawTags(
+                file.size, file.modified, file.ext,
+                r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE).orEmpty(),
+                r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST).orEmpty(),
+                if (dash) audio.equals("yes", true) else null,
+                if (dash) video.equals("yes", true) else null
             )
-        }
-
-        // b 站缓存：纯数字文件名的 m4s 用 entry.json 的视频标题
-        if (!dirEntryTitle.isNullOrBlank() && songsHere.isNotEmpty()) {
-            songsHere.replaceAll { s ->
-                if (s.title.matches(Regex("\\d+"))) s.copy(title = dirEntryTitle) else s
-            }
-        }
-
-        if (songsHere.isNotEmpty()) {
-            val list = folderSongs.getOrPut(songsHere[0].folder) { mutableListOf() }
-            list.addAll(songsHere)
-            all.addAll(songsHere)
-        }
-        for ((id, name) in subDirs) {
-            // 子目录名拼上父路径：A/周杰伦 与 B/周杰伦 各自独立成歌单
-            val childPath = if (folderPath == null) name else "$folderPath/$name"
-            scanDir(treeUri, id, childPath, folderSongs, lyrics, all, useFileNameTitle)
-        }
-    }
-
-    /** 标题显示开关：开 → 歌名用文件名（忽略标签标题）；默认关（优先标签标题）。 */
-    private fun useFileNameTitle(): Boolean =
-        context.getSharedPreferences("player", Context.MODE_PRIVATE)
-            .getBoolean("title_from_filename", false)
-
-    private fun isAudio(mime: String, name: String): Boolean {
-        if (mime.startsWith("audio/")) return true
-        return extOf(name) in audioExts
-    }
-
-    /**
-     * 读取内嵌标题/艺术家。
-     * - **MP3 一律用 Id3TagReader 自解析**：MediaMetadataRetriever 对含非法 UTF-8 字节的
-     *   metadata 会触发 JNI NewStringUTF abort（SIGABRT，进程直接崩，try/catch 拦不住，
-     *   粉丝实测闪退即此）。自解析按帧字节解码，永不崩溃。
-     * - 其他格式（M4A/FLAC/WAV/AAC/OGG/m4s）metadata 为标准 UTF-8，MMR 风险低，保持原路径。
-     */
-    private fun readTags(uri: Uri, name: String): Pair<String?, String?> {
-        if (extOf(name) == "mp3") {
-            return Id3TagReader.read(context, uri)
-        }
-        return try {
-            val r = MediaMetadataRetriever()
-            r.setDataSource(context, uri)
-            val title = cleanTag(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE))
-            val artist = cleanTag(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST))
+        } finally {
             r.release()
-            title to artist
-        } catch (e: Exception) {
-            null to null
         }
     }
 
@@ -340,54 +331,6 @@ class LibraryScanner(
         } catch (e: Exception) {
             null
         }
-    }
-
-    /** m4s 是否有音频轨道（b 站缓存同时有视频流/音频流两个 m4s，视频流要跳过）。读取失败保守返回 true。 */
-    private fun hasAudioTrack(uri: Uri): Boolean {
-        return try {
-            val ex = MediaExtractor()
-            ex.setDataSource(context, uri, null)
-            var has = false
-            for (i in 0 until ex.trackCount) {
-                val fmt = ex.getTrackFormat(i)
-                if (fmt.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
-                    has = true
-                    break
-                }
-            }
-            ex.release()
-            has
-        } catch (e: Exception) {
-            true
-        }
-    }
-
-    /** m4s 是否有视频轨道（b 站 video.m4s 含视频轨，可进视频页播放）。 */
-    private fun hasVideoTrack(uri: Uri): Boolean {
-        return try {
-            val ex = MediaExtractor()
-            ex.setDataSource(context, uri, null)
-            var has = false
-            for (i in 0 until ex.trackCount) {
-                val fmt = ex.getTrackFormat(i)
-                if (fmt.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
-                    has = true
-                    break
-                }
-            }
-            ex.release()
-            has
-        } catch (e: Exception) {
-            false
-        }
-    }
-
-    private fun isLyric(name: String): Boolean = extOf(name) in lyricExts
-
-    /** 3.0.6：是否图片（按 mime 或扩展名，任一命中即可 —— 部分 provider 的 mime 是空的）。 */
-    private fun isImage(mime: String, name: String): Boolean {
-        if (mime.startsWith("image/")) return true
-        return extOf(name) in imageExts
     }
 
     /**
@@ -467,28 +410,20 @@ class LibraryScanner(
         foldersWithSongs: Set<String>
     ) {
         if (coverCandidates.isEmpty()) return
-        for (parent in foldersWithSongs) {
-            if (out.containsKey(parent)) continue
-            val prefix = "$parent/"
-            var bestName: String? = null
-            var bestUri: Uri? = null
-            for ((folder, candidates) in coverCandidates) {
-                // 只认直接子目录：`parent/x`，且 x 里不能再有斜杠
-                if (!folder.startsWith(prefix)) continue
-                if (folder.substring(prefix.length).contains('/')) continue
-                // 子目录里自己还有歌 → 那是另一个专辑，别抢它的封面
-                if (folder in foldersWithSongs) continue
-                // 子目录里没有图 → 跳过
-                if (candidates.isEmpty()) continue
-                for ((name, uri) in candidates) {
-                    if (bestName == null || CoverPickRules.compare(name, bestName) < 0) {
-                        bestName = name
-                        bestUri = uri
-                    }
+        // 每个图片目录只检查自己的直接父目录，避免歌单数 × 图片目录数次比较。
+        val best = HashMap<String, Pair<String, Uri>>()
+        for ((folder, candidates) in coverCandidates) {
+            if (folder in foldersWithSongs || '/' !in folder) continue
+            val parent = folder.substringBeforeLast('/')
+            if (parent !in foldersWithSongs || parent in out) continue
+            for (candidate in candidates) {
+                val previous = best[parent]
+                if (previous == null || CoverPickRules.compare(candidate.first, previous.first) < 0) {
+                    best[parent] = candidate
                 }
             }
-            if (bestUri != null) out[parent] = bestUri
         }
+        for ((parent, candidate) in best) out[parent] = candidate.second
     }
 
     /**
@@ -509,6 +444,7 @@ class LibraryScanner(
     }
 
     companion object {
+        private val workers = java.util.concurrent.Executors.newFixedThreadPool(3)
         const val DEFAULT_FOLDER = "根目录"
 
         /**
@@ -529,7 +465,9 @@ class LibraryScanner(
          * 不碰 context/resolver，放这儿测试才能直接调用（原先写成实例方法，
          * 而单测按 `LibraryScanner.mergeRootScans(...)` 调用 → 编译不过）。
          */
-        fun mergeRootScans(scans: List<RootScan>): MusicLibrary {
+        fun mergeRootScans(scans: List<RootScan>): MusicLibrary = mergeRoots(scans, sort = true)
+
+        private fun mergeRoots(scans: List<RootScan>, sort: Boolean): MusicLibrary {
             if (scans.isEmpty()) return MusicLibrary(emptyList(), emptyList(), emptyMap())
             // 统计每个相对路径出现在几个根里（>1 才需要消歧）
             val relCounts = HashMap<String, Int>()
@@ -539,7 +477,6 @@ class LibraryScanner(
                 }
             }
             // 按最终名合并（同一相对路径跨根重命名结果一致，缓存进 renamed）
-            val folderSongs = mutableMapOf<String, MutableList<Song>>()
             val lyrics = mutableMapOf<String, LyricRef>()
             val folderCovers = mutableMapOf<String, Uri>()
             val all = mutableListOf<Song>()
@@ -550,7 +487,9 @@ class LibraryScanner(
                     renamed.getOrPut(rel) { mergedFolderName(scan.label, rel, relCounts) }
                 for ((k, ref) in scan.lyrics) {
                     // 歌词 key 格式恒为「相对路径/stem」（scanDir 注册），拆开重拼最终前缀
-                    lyrics["${finalName(k.substringBeforeLast('/'))}/${k.substringAfterLast('/')}"] = ref
+                    val folder = finalName(k.substringBeforeLast('/'))
+                    lyrics["$folder/${k.substringAfterLast('/')}"] =
+                        if (folder == ref.folder) ref else ref.copy(folder = folder)
                 }
                 // 3.0.6：封面跟着歌单一起改名（否则多根时封面按相对路径查不到）
                 for ((rel, uri) in scan.folderCovers) {
@@ -558,17 +497,16 @@ class LibraryScanner(
                 }
                 for (song in scan.songs) {
                     if (!seenSongs.add(song.uri.toString())) continue
-                    val fixed = song.copy(folder = finalName(song.folder))
+                    val folder = finalName(song.folder)
+                    val fixed = if (folder == song.folder) song else song.copy(folder = folder)
                     all.add(fixed)
-                    folderSongs.getOrPut(fixed.folder) { mutableListOf() }.add(fixed)
                 }
             }
-            val playlists = folderSongs.map { (name, s) ->
-                Playlist(name, NameOrder.sortedByNames(s) { it.title })
-            }.let { NameOrder.sortedByNames(it) { p -> p.name } }
+            val ordered = if (sort) NameOrder.sortedByNames(all) { it.title } else all
+            val playlists = ordered.groupBy { it.folder }.map { Playlist(it.key, it.value) }
             return MusicLibrary(
-                playlists = playlists,
-                allSongs = NameOrder.sortedByNames(all) { it.title },
+                playlists = if (sort) NameOrder.sortedByNames(playlists) { it.name } else playlists,
+                allSongs = ordered,
                 lyrics = lyrics,
                 folderCovers = folderCovers
             )
@@ -600,12 +538,11 @@ class LibraryScanner(
             // 3.0.6：封面也合并（旧库的保留，新根的补上）
             val folderCovers = HashMap<String, Uri>(old.folderCovers)
             folderCovers.putAll(fresh.folderCovers)
-            val playlists = all.groupBy { it.folder }
-                .map { (name, list) -> Playlist(name, NameOrder.sortedByNames(list) { it.title }) }
-                .let { NameOrder.sortedByNames(it) { p -> p.name } }
+            val ordered = NameOrder.sortedByNames(all) { it.title }
+            val playlists = ordered.groupBy { it.folder }.map { Playlist(it.key, it.value) }
             return MusicLibrary(
-                playlists = playlists,
-                allSongs = NameOrder.sortedByNames(all) { it.title },
+                playlists = NameOrder.sortedByNames(playlists) { it.name },
+                allSongs = ordered,
                 lyrics = lyrics,
                 folderCovers = folderCovers
             )

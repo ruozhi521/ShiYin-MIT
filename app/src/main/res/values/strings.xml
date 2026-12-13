@@ -4,6 +4,17 @@
     <string name="choose_folder">选择文件夹</string>
     <string name="rescan">重新扫描</string>
     <string name="change_folder">添加扫描文件夹</string>
+    <string name="manage_scan_folders">管理扫描文件夹</string>
+    <string name="manage_scan_folders_hint">移除后将重新扫描剩余文件夹，不会删除手机里的音频文件。</string>
+    <string name="manage_scan_folders_empty">还没有添加扫描文件夹。可在媒体库设置中点「添加扫描文件夹」。</string>
+    <string name="manage_scan_folders_busy">正在更新音乐库，请稍后再移除文件夹</string>
+    <string name="scan_folder_internal">内部存储</string>
+    <string name="remove_scan_folder">移除</string>
+    <string name="remove_scan_folder_named">移除「%1$s」</string>
+    <string name="remove_scan_folder_confirm">停止扫描「%1$s」？\n\n手机里的音频文件不会被删除，之后可以重新添加。</string>
+    <string name="remove_scan_folders_all">全部移除</string>
+    <string name="remove_scan_folders_confirm">移除全部 %1$d 个扫描文件夹？\n\n音乐库将清空。手机里的音频文件不会被删除，之后可以重新添加文件夹。</string>
+    <string name="scan_folders_removed">已移除全部扫描文件夹</string>
     <!-- 3.0.1：一键扫描文件库（方案 D：媒体库发现 + 逐个引导授权） -->
     <string name="scan_all">一键扫描文件库</string>
     <string name="scan_all_title">一键扫描文件库</string>
@@ -272,7 +283,7 @@
     <string name="mt_delete_failed">删除失败，请重试</string>
     <string name="mt_no_space">设备存储空间可能不足（需约 216 MB）</string>
     <string name="mt_beams_title">高质量解码（较慢）</string>
-    <string name="mt_beams_hint">关闭＝快速（贪心解码），出译文最快；开启＝beam 搜索，译文更稳但每句耗时约几倍。默认关闭。</string>
+    <string name="mt_beams_hint">开启后会比较多个候选译文，速度较慢。长按歌词可预览相邻两行的合译，适用于被拆开的日语句子。</string>
     <string name="trans_partial_fail">部分歌词未能翻译（%1$d 行），可重试</string>
     <string name="trans_all_fail">翻译失败，请检查 API 配置或网络</string>
     <string name="trans_ok">翻译完成</string>
@@ -319,7 +330,7 @@
     <string name="asr_title">歌词识别</string>
     <!-- 3.1：多模型（日语 / 韩语），文案带参数，跟随当前所选模型 -->
     <string name="asr_model_choose">识别语言</string>
-    <string name="asr_need_model_msg">首次使用需要下载%1$s识别模型（约 %2$dMB，建议 Wi-Fi）。\n\n识别会生成带时间戳的 .lrc 歌词文件，保存到音频同目录，播放即可显示歌词；之后可配合「翻译设置」逐句翻译。</string>
+    <string name="asr_need_model_msg">首次使用需要下载%1$s识别模型（约 %2$dMB，建议 Wi-Fi）。\n\n识别会先保存独立草稿。没有原稿时自动保存歌词，已有原稿时可选择保留、另存或替换。</string>
     <string name="asr_ready_msg">%1$s模型已就绪。选择音频文件即可生成带时间戳的歌词（.lrc），识别在后台进行，处理速度约为音频时长的 1/3～1 倍，请耐心等待。</string>
     <string name="asr_download_model">下载识别模型（约 %1$dMB）</string>
     <string name="asr_delete_model_confirm">删除已下载的%1$s识别模型？\n\n（约 %2$d MB，删除后需要重新下载才能生成歌词。\n如果生成歌词时总是闪退，可以先删掉重新下载一次试试。）</string>
@@ -434,6 +445,8 @@
     <string name="segment_playlists">歌单</string>
     <string name="segment_artists">歌手</string>
     <string name="playlist_sort">歌单排序</string>
+    <string name="playlist_sort_button">%1$s ▾</string>
+    <string name="playlist_sort_current">歌单排序，当前为%1$s，点击更改</string>
     <string name="sort_default">默认顺序</string>
     <string name="sort_name">按名称</string>
     <string name="sort_recent">按最近播放</string>
@@ -479,8 +492,8 @@
     <string name="font_serif">衬线</string>
     <string name="font_mono">等宽</string>
     <string name="search">搜索</string>
-    <string name="search_hint">搜索歌单或歌曲</string>
-    <string name="search_prompt">输入关键词搜索歌单或歌曲</string>
+    <string name="search_hint">搜索音乐库</string>
+    <string name="search_prompt">输入歌单名、歌名、文件名或歌手名\n完整匹配的结果会排在前面</string>
     <string name="search_none">没有找到相关内容</string>
     <string name="auto_scan">启动时自动扫描文件夹</string>
     <string name="ok">确定</string>

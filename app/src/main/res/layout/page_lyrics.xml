@@ -37,11 +37,24 @@
             android:textStyle="bold" />
 
     </LinearLayout>
+    <TextView
+        android:id="@+id/lyricOrigin"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:minHeight="44dp"
+        android:background="?attr/selectableItemBackground"
+        android:ellipsize="end"
+        android:gravity="center_vertical|end"
+        android:paddingHorizontal="6dp"
+        android:singleLine="true"
+        android:textColor="@color/text_normal"
+        android:textSize="13sp" />
+
     <LinearLayout
         android:id="@+id/lyricsToolsRow"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
+        android:layout_marginTop="0dp"
         android:gravity="end"
         android:orientation="horizontal">
         <Button

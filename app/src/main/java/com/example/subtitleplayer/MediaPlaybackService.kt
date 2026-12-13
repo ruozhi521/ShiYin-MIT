@@ -175,6 +175,15 @@ class MediaPlaybackService : Service() {
     private var lyricMap: Map<String, LyricRef> = emptyMap()
     private var lyricLines: List<SubtitleLine> = emptyList()
     private var lyricName: String? = null
+    private val lyricWorker = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "song-lyrics").apply { isDaemon = true }
+    }
+    @Volatile private var lyricTicket = 0L
+    private var pendingLyrics: java.util.concurrent.Future<*>? = null
+    private var loadingLyrics = false
+    fun lyricsLoading(): Boolean = loadingLyrics
+    internal var lyricPage: TranslationVault.Page? = null
+        private set
     private var lyricTrans: Map<Int, String> = emptyMap()
 
     private var audioManager: AudioManager? = null
@@ -439,6 +448,8 @@ class MediaPlaybackService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
+        ++lyricTicket
+        lyricWorker.shutdownNow()
         lyriconBridge.destroy()
         savePosition()
         handler.removeCallbacks(progressRunnable)
@@ -504,6 +515,13 @@ class MediaPlaybackService : Service() {
         } else {
             PlaybackLog.log("error -> STOP (whole list failed, ${playFailedUris.size}/${songs.size})")
             playFailedUris.clear()
+            ++lyricTicket
+            loadingLyrics = false
+            lyricLines = emptyList()
+            lyricName = null
+            lyricPage = null
+            lyricTrans = emptyMap()
+            invalidateSessionLyric()
             listener?.onSongChanged(null, emptyList(), null)
         }
     }
@@ -967,8 +985,14 @@ class MediaPlaybackService : Service() {
             "playCurrent #$index engine=${if (engineShouldUseExo()) "exo" else "media"} flip=$channelFlipOn ${song.uri.lastPathSegment}"
         )
 
-        loadLyric(song)
+        lyricLines = emptyList()
+        lyricName = null
+        lyricTrans = emptyMap()
+        lyricPage = null
+        invalidateSessionLyric()
+        requestLyrics(song)
         lyriconBridge.syncSong(song, lyricLines, lyricTrans, 0)
+        desktopLyrics?.updateLyrics(lyricLines, lyricTrans, 0)
         loadNotificationArtwork(song)
         listener?.onSongChanged(song, lyricLines, lyricName)
 
@@ -1389,48 +1413,62 @@ class MediaPlaybackService : Service() {
 
     // ---------- 歌词 ----------
 
-    private fun loadLyric(song: Song) {
-        parseLyric(song)
-        // 歌词校准（2.2）：文件自带的 [offset:] 已由解析器算进时间戳，
-        // 这里只叠加「应用内追加偏移」（按歌曲记忆，重启保留）
-        val off = try { LyricOffset.load(this, song.uri.toString()) } catch (e: Exception) { 0 }
-        if (off != 0) lyricLines = LyricOffset.applyToLines(lyricLines, off)
-        // 3.1.5：歌词换了 → 下发给 MediaSession 的 LRC 也要重算
-        invalidateSessionLyric()
+    /** 文件读取只在后台执行。即使连续切到同一首歌，也只接受最后一次请求。 */
+    private fun requestLyrics(song: Song, keepOnMiss: Boolean = false) {
+        val ticket = ++lyricTicket
+        val refs = lyricMap
+        loadingLyrics = true
+        pendingLyrics?.cancel(false)
+        pendingLyrics = lyricWorker.submit {
+            if (ticket != lyricTicket) return@submit
+            val source = try {
+                parseLyric(song, refs)
+            } catch (e: Exception) {
+                PlaybackLog.log("lyric read error: " + e.javaClass.simpleName)
+                null
+            }
+            if (ticket != lyricTicket) return@submit
+            val raw = source?.first.orEmpty()
+            val offset = runCatching { LyricOffset.load(this, song.uri.toString()) }.getOrDefault(0)
+            val lines = if (offset != 0) LyricOffset.applyToLines(raw, offset) else raw
+            val page = if (lines.isEmpty()) null else runCatching {
+                TranslationVault.open(this, song.uri.toString(), lines)
+            }.getOrNull()
+            handler.post {
+                if (ticket != lyricTicket || currentSong()?.uri != song.uri) return@post
+                loadingLyrics = false
+                if (keepOnMiss && lines.isEmpty() && lyricLines.isNotEmpty()) return@post
+                lyricLines = lines
+                lyricName = source?.second
+                lyricPage = page
+                lyricTrans = page?.view().orEmpty()
+                invalidateSessionLyric()
+                listener?.onSongChanged(song, lines, lyricName)
+                lyriconBridge.syncSong(song, lines, lyricTrans, durationMs)
+                desktopLyrics?.updateLyrics(lines, lyricTrans, reportedPosition())
+                updateMediaSession(isPlaying())
+                if (isPrepared) {
+                    val pos = reportedPosition()
+                    listener?.onProgress(pos, durationMs, lyricIndexAt(pos))
+                }
+            }
+        }
     }
 
-    /** 仅解析歌词三来源（外部 lrc/vtt / 应用内识别兜底 / 内嵌），不做偏移。 */
-    private fun parseLyric(song: Song) {
-        lyricLines = emptyList()
-        lyricName = null
-        // 载入当前翻译引擎的本地译文缓存（桌面歌词双行显示用）
-        lyricTrans = try {
-            LyricTranslationCache.loadForProvider(this, currentTranslationProvider())[song.uri.toString()]
-                ?: emptyMap()
-        } catch (e: Exception) {
-            emptyMap()
-        }
-        // 3.1.5：按用户选的优先级依次尝试（设置 → 歌词 → 「内嵌歌词优先」）。
-        //
-        // 粉丝「月宫ルナ」：「外置歌词优先级大于内嵌歌词，我觉得这算是一个小瑕疵」。
-        // 两种顺序各有道理（外置是用户自己校准/导出的，内嵌是跟这个音频配套的），
-        // 所以做成开关，默认仍是外置优先 —— 老用户观感不变。
+    private fun parseLyric(song: Song, refs: Map<String, LyricRef>): Pair<List<SubtitleLine>, String>? {
         val order = LyricSourceRules.order(
             getSharedPreferences("player", Context.MODE_PRIVATE)
                 .getBoolean(LyricSourceRules.KEY_EMBEDDED_FIRST, false)
         )
         for (source in order) {
             val loaded = when (source) {
-                LyricSourceRules.Source.EXTERNAL -> loadExternalLyric(song)
+                LyricSourceRules.Source.EXTERNAL -> loadExternalLyric(song, refs)
                 LyricSourceRules.Source.ASR -> loadAsrLyric(song)
                 LyricSourceRules.Source.EMBEDDED -> loadEmbeddedLyric(song)
             }
-            if (loaded != null) {
-                lyricLines = loaded.first
-                lyricName = loaded.second
-                return
-            }
+            if (loaded != null) return loaded
         }
+        return null
     }
 
     /**
@@ -1439,8 +1477,8 @@ class MediaPlaybackService : Service() {
      * 读失败（文件被删/无权限/空）返回 null，交给下一个来源 ——
      * 不能因为一个坏文件就整首歌没歌词。
      */
-    private fun loadExternalLyric(song: Song): Pair<List<SubtitleLine>, String>? {
-        val ref = LibraryScanner.findLyric(song, lyricMap) ?: return null
+    private fun loadExternalLyric(song: Song, refs: Map<String, LyricRef>): Pair<List<SubtitleLine>, String>? {
+        val ref = LibraryScanner.findLyric(song, refs) ?: return null
         return try {
             val bytes = contentResolver.openInputStream(ref.uri)?.use { it.readBytes() }
             if (bytes == null || bytes.isEmpty()) return null
@@ -1459,12 +1497,9 @@ class MediaPlaybackService : Service() {
      */
     private fun loadAsrLyric(song: Song): Pair<List<SubtitleLine>, String>? {
         return try {
-            val stem = song.fileStem.ifBlank {
-                song.uri.lastPathSegment?.substringAfterLast('/')
-                    ?.substringBeforeLast('.') ?: ""
-            }
-            if (stem.isBlank()) return null
-            val f = java.io.File(filesDir, "asr_lrc/$stem.lrc")
+            val store = LyricStore(this, song.uri, emptyList(), song)
+            store.migrateIfNeeded()
+            val f = store.files.current
             if (!f.exists()) return null
             val parsed = SubtitleParser.parse(decodeText(f.readBytes()))
             if (parsed.isEmpty()) null else parsed to "识别歌词"
@@ -1499,21 +1534,17 @@ class MediaPlaybackService : Service() {
         return idx
     }
 
-    private fun currentTranslationProvider(): String =
-        getSharedPreferences("player", Context.MODE_PRIVATE)
-            .getString("trans_provider", TranslationProvider.OPENAI.id)
-            ?: TranslationProvider.OPENAI.id
-
-    /** 翻译完成后由 Activity 调用：重新载入当前歌的译文缓存，刷新桌面歌词。 */
+    /** 同一进程共享按歌曲缓存的译文，写盘无需挡住播放和桌面歌词刷新。 */
     fun reloadLyricTranslations() {
         val song = currentSong() ?: return
-        lyricTrans = try {
-            LyricTranslationCache.loadForProvider(this, currentTranslationProvider())[song.uri.toString()]
-                ?: emptyMap()
-        } catch (e: Exception) {
-            emptyMap()
+        if (lyricLines.isEmpty()) return
+        val page = lyricPage
+        if (page == null || page.mode != TranslationVault.mode(this)) {
+            requestLyrics(song, keepOnMiss = true)
+            return
         }
-        // 3.1.5：译文变了 → 下发的 LRC 也要带上译文
+        lyricTrans = page.view()
+        lyriconBridge.syncSong(song, lyricLines, lyricTrans, durationMs)
         invalidateSessionLyric()
         desktopLyrics?.updateLyrics(lyricLines, lyricTrans, reportedPosition())
         updateMediaSession(isPlaying())
@@ -1526,29 +1557,11 @@ class MediaPlaybackService : Service() {
     fun applyLyricOffset(offsetMs: Int) {
         val song = currentSong() ?: return
         try { LyricOffset.save(this, song.uri.toString(), offsetMs) } catch (e: Exception) { }
-        loadLyric(song)
-        listener?.onSongChanged(song, lyricLines, lyricName)
-        lyriconBridge.syncSong(song, lyricLines, lyricTrans, durationMs)
-        desktopLyrics?.updateLyrics(lyricLines, lyricTrans, reportedPosition())
-        updateMediaSession(isPlaying()) // 3.1.5：下发的 LRC 跟着校准后的时间戳重算
+        requestLyrics(song)
     }
 
-    /**
-     * 重新载入当前歌的歌词文件（3.1.1）。
-     *
-     * 用户在歌词页长按「改原文」把新正文写进 .lrc 之后，播放器手上还是旧的那份 ——
-     * 不重读的话，界面上刚改的字过一会儿又被旧内容顶回去（进度回调会用旧列表算高亮）。
-     *
-     * 不走 [applyLyricOffset]：那个会把「应用内追加偏移」也重写一遍，
-     * 而这里只是文件内容变了，偏移语义完全没动。
-     */
     fun reloadCurrentLyric() {
-        val song = currentSong() ?: return
-        loadLyric(song)
-        listener?.onSongChanged(song, lyricLines, lyricName)
-        lyriconBridge.syncSong(song, lyricLines, lyricTrans, durationMs)
-        desktopLyrics?.updateLyrics(lyricLines, lyricTrans, reportedPosition())
-        updateMediaSession(isPlaying()) // 3.1.5：歌词正文改了，下发的 LRC 也要换
+        currentSong()?.let { requestLyrics(it) }
     }
 
     // ---------- 桌面歌词 ----------
@@ -1598,33 +1611,23 @@ class MediaPlaybackService : Service() {
         desktopLyrics?.refreshStyle()
     }
 
-    /**
-     * 音乐库重新扫描后：更新歌词映射并重载当前歌的歌词（1.33.1）。
-     * 场景：ASR 刚生成了正在播放这首歌的 .lrc——不用切歌即可看到歌词。
-     * 注意走 listener.onSongChanged 会让倍速按钮显示回 1x，调用方需重新同步按钮文本。
-     */
+    /** 补齐预览队列的标签。保留播放顺序、位置和音频引擎状态。 */
+    fun refreshQueueMetadata(library: MusicLibrary) {
+        if (songs.isEmpty()) return
+        val byUri = library.allSongs.associateBy { it.uri }
+        val before = currentSong()
+        songs = songs.map { byUri[it.uri] ?: it }
+        if (currentSong() != before) {
+            loadNotificationArtwork(currentSong())
+            listener?.onSongChanged(currentSong(), lyricLines, lyricName)
+            updateMediaSession(isPlaying())
+        }
+    }
+
     fun refreshLyricMap(newMap: Map<String, LyricRef>) {
         this.lyricMap = newMap
         val song = currentSong() ?: return
-        // 3.0.1：扫描结果没命中这首歌时，**不要**把界面上的歌词推空。
-        // 粉丝反馈「识别过程中有字幕，识别完就没了」：识别完成会触发文件夹重扫 →
-        // 这里 → loadLyric → parseLyric 开头就把 lyricLines 清空重新解析；只要这一刻
-        // 新 map 里没有这首歌（扫描时序 / key 未对齐），onSongChanged 的空列表就会把
-        // 识别过程中的实时字幕清掉 —— 而识别结果其实已经写进音频同目录的 .lrc 了。
-        val before = lyricLines
-        val beforeName = lyricName
-        loadLyric(song)
-        if (lyricLines.isEmpty() && before.isNotEmpty()) {
-            lyricLines = before
-            lyricName = beforeName
-            PlaybackLog.log(
-                "refreshLyricMap: no hit for '${song.title}', keep ${before.size} lines"
-            )
-            return
-        }
-        PlaybackLog.log("refreshLyricMap: '${song.title}' -> ${lyricLines.size} lines")
-        listener?.onSongChanged(song, lyricLines, lyricName)
-        lyriconBridge.syncSong(song, lyricLines, lyricTrans, durationMs)
+        requestLyrics(song, keepOnMiss = true)
     }
 
     // ---------- 音频焦点 ----------
@@ -1843,7 +1846,9 @@ class MediaPlaybackService : Service() {
             sessionArtworkSongUri = null
             return
         }
+        notificationArtwork = null
         CoverLoader.load(this, song.uri, 96, folder = song.folder, songSize = song.size) { bmp ->
+            if (currentSong()?.uri != song.uri) return@load
             notificationArtwork = bmp
             showForeground()
             updateMediaSession(isPlaying())

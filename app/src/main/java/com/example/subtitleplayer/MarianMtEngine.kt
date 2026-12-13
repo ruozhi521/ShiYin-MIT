@@ -7,6 +7,7 @@ import java.io.File
 import java.nio.LongBuffer
 import kotlin.math.exp
 import kotlin.math.ln
+import kotlin.math.pow
 
 /**
  * 离线日→中翻译引擎（MarianMT + ONNX Runtime），**全本地、不联网**。
@@ -301,9 +302,7 @@ internal object MtDecode {
             val logits = nextLogits(seq.toIntArray())
             if (logits.isEmpty()) break
             val banned = bannedNgrams(seq, noRepeatNgramSize)
-            var next = argmax(logits, MarianBpe.PAD_ID, banned)
-            // 整个词表都被禁时退回普通 argmax：宁可重复一次，也不能提前截断
-            if (next < 0) next = argmax(logits, MarianBpe.PAD_ID)
+            val next = argmax(logits, MarianBpe.PAD_ID, banned)
             if (next < 0 || next == eosId) break
             out.add(next)
             seq.add(next)
@@ -372,7 +371,7 @@ internal object MtDecode {
             }
             if (skip) continue
             val v = logits[i]
-            if (v > bestV || (v == bestV && best < 0)) {
+            if (v.isFinite() && v > bestV) {
                 bestV = v
                 best = i
             }
@@ -389,29 +388,32 @@ internal object MtDecode {
      * 内部拿**原始 logit** 比较即可（减的是同一个 logZ，单调性不变），
      * 这样也避免先转 log 概率再比较带来的精度损失。
      */
-    fun logSoftmaxTopK(logits: FloatArray, k: Int, blockId: Int): List<Pair<Int, Double>> {
+    fun logSoftmaxTopK(
+        logits: FloatArray, k: Int, blockId: Int, banned: IntArray = EMPTY_INT
+    ): List<Pair<Int, Double>> {
         if (k <= 0) return emptyList()
 
         var maxV = Float.NEGATIVE_INFINITY
         for (i in logits.indices) {
             if (i == blockId) continue
-            if (logits[i] > maxV) maxV = logits[i]
+            if (logits[i].isFinite() && logits[i] > maxV) maxV = logits[i]
         }
         if (maxV == Float.NEGATIVE_INFINITY) return emptyList()
         var sum = 0.0
         for (i in logits.indices) {
-            if (i == blockId) continue
-            sum += exp((logits[i] - maxV).toDouble())
+            if (i == blockId || !logits[i].isFinite()) continue
+            sum += exp(logits[i].toDouble() - maxV)
         }
         if (sum <= 0.0) return emptyList()
-        val logZ = maxV + ln(sum)
+        val logSum = ln(sum)
 
         // 维护按 logit 降序的两个定长数组（插入式，O(V·k) 且无额外分配）
         val topLogit = FloatArray(k) { Float.NEGATIVE_INFINITY }
         val topIdx = IntArray(k) { -1 }
         var filled = 0
         for (i in logits.indices) {
-            if (i == blockId) continue
+            // 只在挑选时排除复读项。若先屏蔽再归一化，会虚增陷入复读的束的得分。
+            if (i == blockId || !logits[i].isFinite() || (banned.isNotEmpty() && i in banned)) continue
             val v = logits[i]
             if (filled < k) {
                 var pos = filled
@@ -436,15 +438,15 @@ internal object MtDecode {
         }
 
         val out = ArrayList<Pair<Int, Double>>(filled)
-        for (i in 0 until filled) out.add(topIdx[i] to (topLogit[i] - logZ))
+        for (i in 0 until filled) out.add(topIdx[i] to (topLogit[i].toDouble() - maxV - logSum))
         return out
     }
 
+    // 轻度补偿短句偏好，16 步后不再增加长度奖励，避免鼓励无依据的续写。
+    private fun lengthPenalty(steps: Int): Double = ((5.0 + steps.coerceIn(1, 16)) / 6.0).pow(0.3)
+
     /**
-     * beam search（简化实现：不做长度惩罚、不做早停）。
-     *
-     * 代价：每步对每个 beam 跑一次完整 decoder 前向（模型无 KV cache），
-     * 故耗时约为贪心的 numBeams 倍。
+     * 同一步的活跃束等长，按累计 log 概率排序。结束时按生成长度（含 EOS）归一化。
      *
      * @return 分数最高那条假设生成的 token（不含起始 token，不含 EOS）。
      */
@@ -459,46 +461,44 @@ internal object MtDecode {
             return greedySearch(startToken, maxNewTokens, eosId, nextLogits = nextLogits)
         }
 
-        class Hyp(val ids: IntArray, val score: Double, val done: Boolean)
+        class Hyp(val ids: IntArray, val score: Double)
 
-        var active = listOf(Hyp(intArrayOf(startToken), 0.0, false))
-        val finished = ArrayList<Hyp>()
+        var active = listOf(Hyp(intArrayOf(startToken), 0.0))
+        var bestIds: IntArray? = null
+        var bestScore = Double.NEGATIVE_INFINITY
+        val maxPenalty = lengthPenalty(maxNewTokens)
 
         var step = 0
         while (step < maxNewTokens && active.isNotEmpty()) {
+            val penalty = lengthPenalty(step + 1)
             val cands = ArrayList<Hyp>(active.size * numBeams)
             for (h in active) {
+                // 后续 log 概率均 ≤ 0。即使每步概率为 1 且获得最大长度补偿也追不上时，
+                // 当前束和排序在它之后的束都不必再调用 decoder。
+                if (h.score / maxPenalty <= bestScore) break
                 val logits = nextLogits(h.ids)
                 if (logits.isEmpty()) continue
-                val top = logSoftmaxTopK(logits, numBeams, MarianBpe.PAD_ID)
+                val banned = bannedNgrams(h.ids.asList(), DEFAULT_NO_REPEAT_NGRAM)
+                val top = logSoftmaxTopK(logits, numBeams, MarianBpe.PAD_ID, banned)
                 for ((id, lp) in top) {
-                    val nids = h.ids + id
-                    val nscore = h.score + lp
-                    val cand = Hyp(nids, nscore, id == eosId)
-                    if (cand.done) finished.add(cand) else cands.add(cand)
+                    val score = h.score + lp
+                    if (id == eosId) {
+                        if (score / penalty > bestScore) {
+                            bestIds = h.ids
+                            bestScore = score / penalty
+                        }
+                    } else {
+                        cands.add(Hyp(h.ids + id, score))
+                    }
                 }
             }
-            if (cands.isEmpty()) {
-                active = emptyList()
-                break
-            }
-            // 保留分数最高的 numBeams 条继续扩展
             cands.sortByDescending { it.score }
-            active = if (cands.size > numBeams) cands.subList(0, numBeams).toList() else cands
+            active = cands.take(numBeams)
             step++
         }
 
-        // 未完成的假设也参与比较（没有 EOS 时只能选它们）
-        val pool = ArrayList<Hyp>(finished.size + active.size)
-        pool.addAll(finished)
-        pool.addAll(active)
-        if (pool.isEmpty()) return IntArray(0)
-        // 按累加 log 概率选：与上面注释一致，本实现不做长度惩罚
-        val best = pool.maxByOrNull { it.score } ?: pool[0]
-        // 去掉起始 token 与结尾的 EOS
-        val ids = best.ids
-        var end = ids.size
-        if (end > 0 && ids[end - 1] == eosId) end--
-        return if (end <= 1) IntArray(0) else ids.copyOfRange(1, end)
+        // 仅当跑到上限仍没有完整译文时，退回最好的未结束序列。
+        val ids = bestIds ?: active.firstOrNull()?.ids ?: return EMPTY_INT
+        return ids.copyOfRange(1, ids.size)
     }
 }

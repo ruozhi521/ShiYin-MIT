@@ -303,28 +303,48 @@ class MainActivity : AppCompatActivity() {
     }
     /** 本次会话是否已执行过断点续播（后台静默重扫不再重复拉起）。 */
     private var resumedLastSong = false
-    private val translationCaches by lazy {
-        LyricTranslationCache.loadByProvider(this)
+    private var translationPage: TranslationVault.Page? = null
+    private var visibleTranslations: Map<Int, String> = emptyMap()
+
+    private fun bindTranslationPage(song: Song?, lines: List<SubtitleLine>) {
+        translationPage = if (song == null || lines.isEmpty()) null else {
+            val mode = TranslationVault.mode(this)
+            playbackService?.lyricPage?.takeIf {
+                it.uri == song.uri.toString() && it.lines === lines && it.mode == mode
+            } ?: TranslationVault.open(this, song.uri.toString(), lines, mode)
+        }
+        visibleTranslations = translationPage?.view().orEmpty()
     }
 
-    /** 当前 provider 的缓存视图；切换服务商后不会读到其他引擎的译文。 */
-    private val translationCache: MutableMap<String, MutableMap<Int, String>>
-        get() = translationCaches.getOrPut(translationProvider().id) { HashMap() }
+    private fun pageIsCurrent(page: TranslationVault.Page): Boolean =
+        lastSong?.uri?.toString() == page.uri && TranslationVault.mode(this) == page.mode &&
+            (page.lines === lyricLines || page.lines == lyricLines)
 
-    private fun saveTranslationCaches() {
-        LyricTranslationCache.saveByProvider(applicationContext, translationCaches)
+    private fun saveTranslatedPair(song: Song, pos: Int, first: String?, second: String?) {
+        val sheet = translationPage?.takeIf { it.uri == song.uri.toString() && pageIsCurrent(it) } ?: return
+        sheet.pair(pos, first, second)
+        transFailedLines = transFailedLines.filterNot { it.first == pos || it.first == pos + 1 }
+        refreshTranslations(sheet)
     }
 
-    // ---- 歌词校准（2.2）：整体 ± 偏移，应用内立即生效 + 防抖写回歌词文件 ----
-    private var lyricOffsetDialog: AlertDialog? = null
+    private fun refreshTranslations(page: TranslationVault.Page) {
+        if (!pageIsCurrent(page)) return
+        applyTranslations(page.view())
+        playbackService?.reloadLyricTranslations()
+    }
+
+    private fun List<LrcLine>.toSubtitleLines() = map {
+        SubtitleLine((it.startSec * 1000).toInt(), (it.endSec * 1000).toInt(), it.text)
+    }
+
+    // 歌词校准立即在应用内生效，用户确认后才更新文件。
+    @Volatile private var lyricOffsetSaving = false
     private var lyricOffsetLabelView: TextView? = null
     private var lyricOffsetSong: Song? = null
     /** 对话框里跟踪的「文件自带 [offset:] 标签」（后台读出，通常为 0）。 */
     private var lyricOffsetFileTag = 0
     /** 应用内追加偏移（写入 prefs 与歌词文件时都用它）。 */
     private var lyricOffsetExtra = 0
-    private val lyricOffsetWriteHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    private var lyricOffsetWritePending: Runnable? = null
 
     private lateinit var songAdapter: SongAdapter
     private lateinit var lyricAdapter: LyricAdapter
@@ -444,6 +464,9 @@ class MainActivity : AppCompatActivity() {
 
     private val serviceListener = object : MediaPlaybackService.Listener {
         override fun onSongChanged(song: Song?, lines: List<SubtitleLine>, lyricName: String?) {
+            val changedSong = song?.uri != lastSong?.uri
+            if (!changedSong && asrRunning && song != null &&
+                asrLiveUri == song.uri.toString() && asrLiveLines.isNotEmpty()) return
             txtPlayerTitle.text = song?.title ?: ""
             txtPlayerFolder.text = song?.artist ?: ""
             txtMiniTitle.text = song?.title ?: ""
@@ -454,30 +477,31 @@ class MainActivity : AppCompatActivity() {
             // 直接改会覆盖用户在面板里的配置（把隐藏的按钮又显示出来）。
             updateVideoToolVisibility()
             // 切歌：隐藏上一个视频的残留帧，等新视频首帧再显示（2.13）
-            awaitVideoFirstFrame()
+            if (changedSong) awaitVideoFirstFrame()
             // 切歌：重置 ASR 逐窗翻译游标（新歌的行号从 0 重新计数，2.13）
-            resetAsrTranslateState()
+            if (changedSong && !asrRunning) resetAsrTranslateState()
             // 底部迷你条显隐（与 showPage 共用同一个判定，避免两处副本走样）
             updateMiniPlayerVisibility()
             lyricLines = lines
+            lastSong = song
+            lastLyricName = lyricName
+            bindTranslationPage(song, lines)
             currentLyricHighlight = -1
             lyricAdapter.submit(lines)
             // 2.16：切歌后刷新空状态（有歌词则隐藏引导）
             updateLyricsEmpty()
             updateNowLyric(-1)
-            lastSong = song
-            lastLyricName = lyricName
             transFailedLines = emptyList()
             // 翻译请求在途时不重置 translating / 按钮，防止跨歌并发翻译导致译文串歌（1.30）
             if (!translating) {
                 btnTranslate.isEnabled = true
                 btnTranslate.text = getString(R.string.translate)
             }
-            // 切歌后倍速按钮回到 1x（Service 已重置播放速度）
-            btnSpeed.text = "1x"
-            val cachedTrans = song?.let { translationCache[it.uri.toString()] } ?: emptyMap()
-            applyTranslations(cachedTrans)
+            val speed = playbackService?.currentSpeed() ?: 1f
+            btnSpeed.text = if (speed == 1f) "1x" else "${speed}x"
+            applyTranslations(visibleTranslations)
             maybeAutoTranslate(song, lines)
+            if (!changedSong && currentCoverKey == song?.uri?.toString()) return
             imgCd.setImageResource(R.drawable.ic_music_tinted)
             currentCoverKey = song?.uri?.toString()
             // 切歌不主动清背景（会闪纯色）；等封面回调定夺——有封面铺封面，没有则回退。
@@ -530,12 +554,12 @@ class MainActivity : AppCompatActivity() {
             if (!seeking) {
                 updateTime(position)
             }
-            updateNowLyric(lyricIndex)
             // 识别实时歌词激活时（服务里还没有该歌的正式歌词）：按已识别行本地算高亮
             var highlightIdx = lyricIndex
-            if (highlightIdx < 0 && asrLiveUri != null && asrLiveLines.isNotEmpty()) {
+            if (asrRunning && asrLiveUri == lastSong?.uri?.toString() && asrLiveUri != null && asrLiveLines.isNotEmpty()) {
                 highlightIdx = asrLiveLines.indexOfLast { it.startMs <= position }
             }
+            updateNowLyric(highlightIdx)
             if (highlightIdx != currentLyricHighlight) {
                 currentLyricHighlight = highlightIdx
                 lyricAdapter.setCurrent(highlightIdx)
@@ -729,6 +753,7 @@ class MainActivity : AppCompatActivity() {
     // ---- 歌词识别（1.33.1 实验）----
     @Volatile
     private var asrCancelled = false
+    @Volatile private var generationCancelled = false
     /** 本地翻译模型下载的取消标志（3.0）。取消后已下好的文件保留，下次接着下。 */
     @Volatile
     private var mtDownloadCancelled = false
@@ -932,6 +957,11 @@ class MainActivity : AppCompatActivity() {
         txtAsrStatus = findViewById(R.id.txtAsrStatus)
         btnAsrCancel = findViewById(R.id.btnAsrCancel)
         btnAsrCancel.setOnClickListener {
+            if (asrRunning) {
+                generationCancelled = true
+                txtAsrStatus.text = "正在取消识别，保留已完成的草稿…"
+                return@setOnClickListener
+            }
             if (translating) {
                 // 翻译中：置标志即可 —— 引擎每翻完一行检查一次，停下时已翻好的行照常写进缓存。
                 // 此前这里只设 asrCancelled（识别专用标志），所以翻译中怎么点都没反应（粉丝反馈）。
@@ -1142,6 +1172,10 @@ class MainActivity : AppCompatActivity() {
         recyclerLyricFull = findViewById(R.id.recyclerLyricFull)
         btnTranslate = findViewById(R.id.btnTranslate)
         txtLyricsTitle = findViewById(R.id.txtLyricsTitle)
+        findViewById<TextView>(R.id.lyricOrigin).setOnClickListener {
+            val song = lastSong ?: return@setOnClickListener
+            showLyricRecovery(song)
+        }
         lyricsEmpty = findViewById(R.id.lyricsEmpty)
 
         // ---- 发现页 ----
@@ -1159,8 +1193,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnRefreshDiscover).setOnClickListener { loadDiscover() }
 
         // ---- 音乐库页：歌单展示（默认网格大图标，设置里可切树形目录）----
-        // 歌单排序入口（2.13）：库页「歌单/歌手」行最右端的下拉箭头
-        // 3.0.4：切换栏隐藏后排序入口改在搜索行，两处共用同一个对话框
+        updatePlaylistSortButtons()
         findViewById<TextView>(R.id.btnPlaylistSort).setOnClickListener {
             showPlaylistSortDialog()
         }
@@ -1471,25 +1504,8 @@ class MainActivity : AppCompatActivity() {
         if (roots.isNotEmpty()) {
             if (roots.all { hasPersistRead(it) }) {
                 if (prefs.getBoolean(KEY_AUTO_SCAN, false)) {
-                    scanLibrary()
+                    loadCachedLibrary { scanLibrary(silent = fullLibrary != null) }
                 } else {
-                    // 3.1.6：**只读缓存，不再静默重扫**。
-                    //
-                    // 粉丝「月宫ルナ」反馈：「启动时无论有没有文件变化或者勾选开关
-                    // 都会自动扫描文件夹造成不必要的资源占用」。
-                    //
-                    // 她说的没错，而且比"多余扫描"更糟 —— 原来那两个分支**都会扫**：
-                    //   勾选 → scanLibrary()（全量扫描）
-                    //   不勾 → loadCachedLibrary { scanLibrary(silent = true) }（也是扫描）
-                    // 开关只影响"先读缓存还是直接扫"，完全没影响"扫不扫"。
-                    // 于是「启动时自动扫描文件夹」这个开关等于不存在。
-                    //
-                    // 现在不勾就真的只读缓存。代价是：库里有新增文件时不会自动发现，
-                    // 需要用户点「重新扫描」。这正是该开关的字面承诺。
-                    //
-                    // ⚠️ 缓存为空时 loadCachedLibrary 会提示「没有上次的扫描结果，
-                    // 请选择文件夹或点重新扫描」—— 首次使用且关掉自动扫描的用户，
-                    // 看到的是一句明确指引，而不是一片莫名的空白。
                     loadCachedLibrary()
                 }
             } else {
@@ -2141,6 +2157,7 @@ class MainActivity : AppCompatActivity() {
         val primary = if (onCover) getColor(R.color.cover_text_on_photo) else getColor(R.color.text_primary)
         val hint = if (onCover) getColor(R.color.cover_text_hint_on_photo) else getColor(R.color.text_hint)
         txtLyricsTitle.setTextColor(primary)
+        findViewById<TextView>(R.id.lyricOrigin).setTextColor(primary)
         txtPlayerTitle.setTextColor(primary)
         txtPlayerFolder.setTextColor(hint)
         txtTime.setTextColor(primary)
@@ -2613,46 +2630,146 @@ class MainActivity : AppCompatActivity() {
 
     private fun treeUri(): Uri? = savedTreeUris().firstOrNull()
 
-    /**
-     * 扫描音乐库。
-     * @param silent 静默模式（启动时后台刷新）：不弹「扫描中」，仅当库内容有变化才提示，
-     *               让「已导入文件夹新增的文件」不用手动重新扫描就能出现（1.31）
-     */
+    @Volatile private var scanSequence = 0L
+    private var activeRoots: List<Uri> = emptyList()
+    private var activeCacheGeneration = 0L
+    private var fullLibraryRoots: List<Uri>? = null
+    private var showingPreview = false
+
     private fun scanLibrary(silent: Boolean = false) {
-        if (scanning) {
-            // 3.0.6：手动请求不能静默丢弃 —— 排队，等当前扫描收尾后自动补跑
-            if (!silent) {
-                pendingManualRescan = true
-                toast(getString(R.string.scan_wait_current))
-            }
+        startLibraryScan(silent)
+    }
+
+    private fun scanLibraryIncremental(newRoot: Uri, silent: Boolean = false) {
+        startLibraryScan(silent, added = newRoot)
+    }
+
+    /** 新根授权可能在读缓存或扫描期间回来。只允许最新请求提交，与根列表一起校验。 */
+    private fun startLibraryScan(silent: Boolean, added: Uri? = null, force: Boolean = false) {
+        val roots = savedTreeUris()
+        val generation = LibraryCache.generation
+        if (added != null && roots.isNotEmpty() && added !in roots) return
+        val sameTask = scanning && activeRoots == roots && activeCacheGeneration == generation
+        if (sameTask && !silent && !force && added == null) {
+            pendingManualRescan = true
+            toast(getString(R.string.scan_wait_current))
+            return
+        }
+        val old = fullLibrary?.takeIf {
+            added != null && !showingPreview && it.allSongs.isNotEmpty() &&
+                fullLibraryRoots == roots.filterNot { root -> root == added }
+        }
+        if (showingPreview && !sameTask) {
+            showingPreview = false
+            fullLibrary = null
+            library = null
+            onLibraryReady()
+        }
+        val id = ++scanSequence
+        activeRoots = roots
+        activeCacheGeneration = generation
+        pendingManualRescan = false
+        cacheLoading = false
+        dismissScanProgress()
+        if (roots.isEmpty() && (old == null || added == null)) {
+            scanning = false
             return
         }
         scanning = true
-        if (!silent) toast(getString(R.string.scanning))
-        // 3.0.4：非静默扫描时显示进度（大库要扫几分钟，此前只有一句 toast，粉丝以为卡死）
+        val canPreview = old == null && fullLibrary == null
         if (!silent) showScanProgress()
+        val started = android.os.SystemClock.elapsedRealtime()
+        fun current() = id == scanSequence && generation == LibraryCache.generation &&
+            !isFinishing && !isDestroyed
         Thread {
-            val roots = savedTreeUris()
+            val scanner = LibraryScanner(applicationContext, contentResolver)
+            scanner.forceRebuild = force
+            scanner.isCurrent = { current() }
+            var lastProgress = -200L
+            fun report(message: () -> String) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - lastProgress < 200L || !current()) return
+                lastProgress = now
+                val text = message()
+                runOnUiThread {
+                    if (current() && scanning) {
+                        scanProgressText?.text = text
+                        txtLibrarySubtitle.text = text
+                    }
+                }
+            }
+            scanner.onProgress = { folders, songs ->
+                report { getString(R.string.scan_progress, folders, songs) }
+            }
+            scanner.onTags = { done, total, hits, errors ->
+                if (done == hits || done == total) lastProgress = -200L
+                report {
+                    if (done == total) "正在整理曲库 · 共 $total 个文件"
+                    else "读取标签 $done/$total · 已复用 $hits · 失败 $errors"
+                }
+            }
+            if (canPreview) scanner.onPreview = { provisional ->
+                runOnUiThread {
+                    if (current() && scanning && roots == savedTreeUris() && fullLibrary == null) {
+                        showingPreview = true
+                        fullLibrary = provisional
+                        library = applyHidden(provisional)
+                        dismissScanProgress()
+                        onLibraryReady()
+                        refreshOpenViews()
+                        txtLibrarySubtitle.text = "已可播放 · 正在补充歌名和歌手"
+                        PlaybackLog.log("scan preview: ${android.os.SystemClock.elapsedRealtime() - started}ms")
+                    }
+                }
+            }
+            var incomplete = false
             val lib = try {
-                LibraryScanner(this, contentResolver).also { scanner ->
-                    scanner.onProgress = { folders, songs -> reportScanProgress(folders, songs) }
-                }.scanAll(roots)
+                if (old != null && added != null) {
+                    val fresh = scanner.scanOneRoot(added)
+                    val existing = old.allSongs.map { it.folder }.toSet() +
+                        old.lyrics.keys.map { it.substringBeforeLast('/') }
+                    val incoming = fresh.songs.map { it.folder }.toSet() +
+                        fresh.lyrics.keys.map { it.substringBeforeLast('/') }
+                    if (LibraryScanner.needsFullRescan(existing, incoming)) scanner.scanAll(roots)
+                    else LibraryScanner.rebuildFromExisting(old, fresh)
+                } else scanner.scanAll(roots)
             } catch (e: Exception) {
+                incomplete = e is LibraryScanner.IncompleteDirectory
+                PlaybackLog.log("scan stopped: ${e.javaClass.simpleName}")
                 null
             }
+            val finished = android.os.SystemClock.elapsedRealtime()
             runOnUiThread {
+                if (id != scanSequence || isFinishing || isDestroyed) return@runOnUiThread
                 dismissScanProgress()
-                finishScan(lib, silent)
+                if (!current() || roots != savedTreeUris()) {
+                    scanning = false
+                    pendingManualRescan = false
+                    if (showingPreview) {
+                        fullLibrary = null
+                        library = null
+                        showingPreview = false
+                        onLibraryReady()
+                    }
+                    updateLibrarySubtitle()
+                    return@runOnUiThread
+                }
+                finishScan(lib, silent || incomplete)
+                if (incomplete && !silent) toast("文件夹仍在加载，曲库未更新，请稍后重新扫描")
+                if (lib != null && scanner.errors > 0 && !silent) {
+                    toast("有 ${scanner.errors} 个文件无法读取标签，下次扫描会重试")
+                }
+                window.decorView.post {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    PlaybackLog.log("scan UI: scan=${finished - started}ms ready=${now - finished}ms")
+                }
             }
-        }.start()
+        }.apply { isDaemon = true }.start()
     }
-
-    // ---------- 扫描进度（3.0.4）----------
 
     private var scanProgressDialog: AlertDialog? = null
     private var scanProgressText: TextView? = null
-    @Volatile
-    private var scanProgressLastMs = 0L
+
 
     private fun showScanProgress() {
         dismissScanProgress()
@@ -2675,29 +2792,14 @@ class MainActivity : AppCompatActivity() {
         box.addView(bar)
         box.addView(tv)
         scanProgressText = tv
-        scanProgressLastMs = 0L
         val d = AccentDialogBuilder(this)
             .setTitle(R.string.scan_progress_title)
             .setView(box)
-            .setCancelable(false)
+            .setNegativeButton("后台扫描", null)
+            .setCancelable(true)
             .create()
         d.show()
         scanProgressDialog = d
-    }
-
-    /**
-     * 后台线程报告进度 → 节流后刷到对话框。
-     *
-     * 节流是必须的：一次全量扫描会遍历成百上千个目录，每个都 post 一次会把主线程刷爆，
-     * 反而更卡。200ms 一条对「感知得到在动」已经足够。
-     */
-    private fun reportScanProgress(folders: Int, songs: Int) {
-        val now = System.currentTimeMillis()
-        if (now - scanProgressLastMs < 200L) return
-        scanProgressLastMs = now
-        runOnUiThread {
-            scanProgressText?.text = getString(R.string.scan_progress, folders, songs)
-        }
     }
 
     private fun dismissScanProgress() {
@@ -2710,73 +2812,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 添加文件夹后的**增量**扫描（2.13）：只扫新根，与已有库合并，不重扫原有文件夹。
-     *
-     * 大库（几万首）时全量重扫要遍历所有目录，而新增一个文件夹本不需要碰旧目录。
-     * 做法：把「已有库」当成一个虚拟根，与新根的扫描结果一起交给 [LibraryScanner.mergeRootScans]，
-     * 走的合并规则与全量完全一致。
-     *
-     * **安全阀**：跨根同名子文件夹会触发消歧（已有的 `Music` 也要改名 `根A/Music`），
-     * 那种情况增量无法等同全量 —— 检测到撞名就自动退回全量重扫（正确性优先于速度）。
-     *
-     * @param newRoot 刚添加的根
-     */
-    private fun scanLibraryIncremental(newRoot: Uri, silent: Boolean = false) {
-        if (scanning) return
-        val old = library
-        // 没有旧库可合并 → 没有「增量」可言，直接全量
-        if (old == null || old.allSongs.isEmpty()) {
-            scanLibrary(silent)
-            return
-        }
-        scanning = true
-        if (!silent) toast(getString(R.string.scanning))
-        Thread {
-            val scanner = LibraryScanner(this, contentResolver)
-            val fresh = try {
-                scanner.scanOneRoot(newRoot)
-            } catch (e: Exception) {
-                null
-            }
-            if (fresh == null) {
-                runOnUiThread {
-                    scanning = false
-                    if (!silent) toast(getString(R.string.choose_folder_again))
-                }
-                return@Thread
-            }
-            // 撞名检测：新根的相对路径若与已有歌单名重合，消歧会改动旧歌单名 → 必须全量
-            val oldNames = old.allSongs.map { it.folder }.toSet() +
-                old.lyrics.keys.map { it.substringBeforeLast('/') }.toSet()
-            val newRels = fresh.songs.map { it.folder }.toSet() +
-                fresh.lyrics.keys.map { it.substringBeforeLast('/') }.toSet()
-            val needFull = LibraryScanner.needsFullRescan(oldNames, newRels)
-            if (needFull) {
-                PlaybackLog.log("add folder: name clash -> full rescan")
-                runOnUiThread {
-                    scanning = false
-                    scanLibrary(silent)
-                }
-                return@Thread
-            }
-            val merged = try {
-                LibraryScanner.rebuildFromExisting(old, fresh)
-            } catch (e: Exception) {
-                null
-            }
-            if (merged == null) {
-                runOnUiThread {
-                    scanning = false
-                    scanLibrary(silent)
-                }
-            } else {
-                PlaybackLog.log("add folder: incremental scan ok (+${fresh.songs.size})")
-                runOnUiThread { finishScan(merged, silent) }
-            }
-        }.start()
-    }
-
-    /**
      * 按隐藏名单过滤曲库，返回可见曲库（2.14）。
      *
      * 过滤三处：`allSongs`（含视频列表、搜索、收藏、全部歌曲）、
@@ -2785,8 +2820,7 @@ class MainActivity : AppCompatActivity() {
      * 用 [HideRules] 的纯函数判定，两类隐藏：单曲 uri / 文件夹（含子文件夹）。
      */
     private fun applyHidden(full: MusicLibrary): MusicLibrary {
-        val hiddenUris = HiddenStore.hiddenSongs(this)
-        val hiddenFolders = HiddenStore.hiddenFolders(this)
+        val (hiddenUris, hiddenFolders) = HiddenStore.load(this)
         if (hiddenUris.isEmpty() && hiddenFolders.isEmpty()) return full
 
         fun visible(s: Song): Boolean = !HideRules.isSongHidden(
@@ -2815,24 +2849,22 @@ class MainActivity : AppCompatActivity() {
      */
     private fun finishScan(lib: MusicLibrary?, silent: Boolean) {
         scanning = false
-        // 缓存存**完整**库（隐藏的是显示层的事，不该把内容从缓存里抹掉——
-        // 否则恢复时还得重扫，且清缓存会真的丢数据）
-        if (lib != null && lib.allSongs.isNotEmpty()) {
-            LibraryCache.save(applicationContext, lib)
-            // 3.0.6：记下每首歌「首次被收录」的时间（已记录的不动）。
-            // 放在扫描收尾统一写一次，而不是每首歌写一次盘。
-            AddedTimeStore.markSeen(applicationContext, lib.allSongs.map { it.uri.toString() })
-        }
+        updateLibrarySubtitle()
         when {
             lib == null -> if (!silent) toast(getString(R.string.choose_folder_again))
-            lib.allSongs.isEmpty() -> if (!silent) toast(getString(R.string.no_audio))
             else -> {
+                // 已成功枚举的空目录也要替换旧快照。读取失败时则保留旧库。
+                LibraryCache.save(applicationContext, lib)
+                showingPreview = false
+                fullLibraryRoots = savedTreeUris()
                 fullLibrary = lib
                 val shown = applyHidden(lib)
                 val changed = library?.allSongs?.size != shown.allSongs.size ||
                     library?.playlists?.size != shown.playlists.size
                 library = shown
-                if (!silent || changed) {
+                if (lib.allSongs.isEmpty()) {
+                    if (!silent) toast(getString(R.string.no_audio))
+                } else if (!silent || changed) {
                     toast(
                         getString(
                             R.string.loaded_summary,
@@ -2844,12 +2876,13 @@ class MainActivity : AppCompatActivity() {
                 onLibraryReady()
                 refreshOpenViews()
                 // 刚拿到音乐文件夹写权限（重选了文件夹）：把应用内兜底的识别歌词补写回音频同目录
-                if (pendingLrcFlush) {
+                if (pendingLrcFlush && lib.allSongs.isNotEmpty()) {
                     pendingLrcFlush = false
                     flushInternalLrc()
                 }
                 // 歌词映射同步到服务：ASR 新生成的 lrc 无需切歌立即可用（1.33.1）。
                 // refreshLyricMap 走 onSongChanged 会把倍速按钮重置为 1x，需回写真实速度
+                playbackService?.refreshQueueMetadata(shown)
                 playbackService?.refreshLyricMap(shown.lyrics)
                 val spd = playbackService?.currentSpeed() ?: 1f
                 btnSpeed.text = if (spd == 1f) "1x" else "${spd}x"
@@ -2859,18 +2892,16 @@ class MainActivity : AppCompatActivity() {
         if (pendingManualRescan) {
             pendingManualRescan = false
             // 用 post 让当前这轮收尾彻底走完再起下一轮，避免又撞上 scanning 判定
-            window.decorView.post { scanLibrary() }
+            val id = scanSequence
+            window.decorView.post {
+                if (id == scanSequence && !isFinishing && !isDestroyed) scanLibrary()
+            }
         }
     }
 
-    /**
-     * 把应用内兜底的识别歌词（filesDir/asr_lrc 目录里的 .lrc）补写到音频同目录。
-     * 场景：2.0 及更早选文件夹时没申请写权限，识别出的 .lrc 只能存应用内；
-     * 用户在 2.1 里重选一次文件夹（这次会真正授予写权限）后自动搬回音乐文件夹，
-     * 不用重新识别。成功后删除应用内副本。
-     */
+    /** 隐藏曲目也要参与同名判定。补写成功后原文件转为备份。 */
     private fun flushInternalLrc() {
-        val lib = library ?: return
+        val lib = fullLibrary ?: return
         if (lib.allSongs.isEmpty()) return
         Thread {
             val n = try {
@@ -2903,6 +2934,8 @@ class MainActivity : AppCompatActivity() {
             refreshPlaylistsPage()
         } else if (page == Page.VIDEOS) {
             openVideoList()
+        } else if (page == Page.SEARCH) {
+            doSearch(etSearch.text.toString())
         }
     }
 
@@ -2916,13 +2949,17 @@ class MainActivity : AppCompatActivity() {
         artistLoaded = false
         artistGroups = emptyList()
         artistAdapter.submit(emptyList())
-        if (page == Page.LIBRARY && !segArtistsShown()) {
-            // 保持当前分段
-        }
-        // 库变了 → 之前的「是否含视频轨」判定作废（文件可能被替换/删除），清掉重新探测
+        ArtistLoader.invalidate(this)
+        artistLoading = false
+        if (segArtistsShown()) loadArtistsIfNeeded()
         videoFlagCache.clear()
-        warmVideoFlags()
-        maybeResumeLastSong()
+        library?.allSongs?.forEach { song ->
+            song.hasVideo?.let { videoFlagCache[song.uri.toString()] = it }
+        }
+        if (!showingPreview) {
+            warmVideoFlags()
+            maybeResumeLastSong()
+        }
     }
 
     private fun segArtistsShown(): Boolean = recyclerArtists.visibility == View.VISIBLE
@@ -2944,6 +2981,9 @@ class MainActivity : AppCompatActivity() {
      */
     private fun loadCachedLibrary(onDone: (() -> Unit)? = null) {
         val t0 = System.currentTimeMillis()
+        val id = ++scanSequence
+        val generation = LibraryCache.generation
+        val roots = savedTreeUris()
         cacheLoading = true
         Thread {
             val cached = try {
@@ -2966,9 +3006,11 @@ class MainActivity : AppCompatActivity() {
                 "cache load: parse=${tLoad}ms total=${tTotal}ms songs=${shown?.allSongs?.size ?: 0}"
             )
             runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (id != scanSequence || isFinishing || isDestroyed) return@runOnUiThread
                 cacheLoading = false
-                if (cached != null && shown != null && shown.allSongs.isNotEmpty()) {
+                if (generation != LibraryCache.generation || roots != savedTreeUris()) return@runOnUiThread
+                if (cached != null && shown != null) {
+                    fullLibraryRoots = roots
                     fullLibrary = cached
                     library = shown
                     toast(
@@ -2979,7 +3021,8 @@ class MainActivity : AppCompatActivity() {
                         )
                     )
                     onLibraryReady()
-                } else {
+                    refreshOpenViews()
+                } else if (onDone == null) {
                     toast(getString(R.string.no_cache))
                 }
                 // 回调放在最后、且无论成败都调用：
@@ -3133,6 +3176,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         prefs.edit().putString(KEY_PLAYLIST_SORT, chosen).apply()
                         if (chosen == SORT_RANDOM) randomSeed = System.currentTimeMillis()
+                        updatePlaylistSortButtons()
                         applyLibLayout()
                         toast(getString(R.string.sort_applied, plLabels[which - 1]))
                     }
@@ -3156,6 +3200,23 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton(R.string.close, null)
             .show()
+    }
+
+    private fun updatePlaylistSortButtons() {
+        val mode = when (prefs.getString(KEY_PLAYLIST_SORT, SORT_DEFAULT)) {
+            SORT_NAME -> R.string.sort_name
+            SORT_RECENT -> R.string.sort_recent
+            SORT_MODIFIED -> R.string.sort_modified
+            SORT_RANDOM -> R.string.sort_random
+            else -> R.string.sort_default
+        }
+        val label = getString(mode)
+        for (id in intArrayOf(R.id.btnPlaylistSort, R.id.btnSortInline)) {
+            findViewById<TextView>(id).apply {
+                text = getString(R.string.playlist_sort_button, label)
+                contentDescription = getString(R.string.playlist_sort_current, label)
+            }
+        }
     }
 
     // ---------- 发现页 ----------
@@ -3676,7 +3737,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun showSearchPage() {
         etSearch.setText("")
-        doSearch("")
         showPage(Page.SEARCH)
     }
 
@@ -3691,15 +3751,16 @@ class MainActivity : AppCompatActivity() {
             txtSearchHint.text = getString(R.string.search_prompt)
             return
         }
-        val k = q.lowercase(Locale.getDefault())
-        val pl = lib.playlists.filter { it.name.lowercase(Locale.getDefault()).contains(k) }
-        val sg = lib.allSongs.filter { it.title.lowercase(Locale.getDefault()).contains(k) }
-        searchPlaylists = pl
-        searchSongs = sg
-        searchAdapter.submit(pl, sg)
-        txtSearchHint.visibility = if (pl.isEmpty() && sg.isEmpty()) View.VISIBLE else View.GONE
-        if (pl.isEmpty() && sg.isEmpty()) {
+        val result = LibrarySearch.find(lib, q)
+        searchPlaylists = result.playlists
+        searchSongs = result.songs
+        searchAdapter.submit(searchPlaylists, searchSongs, result.exactPlaylists, result.exactSongs)
+        val empty = searchPlaylists.isEmpty() && searchSongs.isEmpty()
+        txtSearchHint.visibility = if (empty) View.VISIBLE else View.GONE
+        if (empty) {
             txtSearchHint.text = getString(R.string.search_none)
+        } else {
+            recyclerSearch.scrollToPosition(0)
         }
     }
 
@@ -3707,7 +3768,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun maybeResumeLastSong() {
         // 每次会话只恢复一次：后台静默重扫替换 library 时不能再拉起播放（1.31）
-        if (resumedLastSong) return
+        if (resumedLastSong || pendingStart != null || playbackService?.currentSongSafe() != null) return
         resumedLastSong = true
         val lib = library ?: return
         val sp = getSharedPreferences("play_state", Context.MODE_PRIVATE)
@@ -3739,6 +3800,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun playSong(songs: List<Song>, index: Int) {
+        // 提前在预览列表点歌时，最终曲库到达不能用上一次播放记录替换当前队列。
+        resumedLastSong = true
         requestNotificationPermission()
         ensureService()
         val svc = playbackService
@@ -3811,8 +3874,13 @@ class MainActivity : AppCompatActivity() {
      * 常常修好一行坏掉两行。让用户把已经正确的部分固定下来，才是越用越好的做法。
      */
     private fun showLyricLineMenu(pos: Int) {
-        val line = lyricLines.getOrNull(pos) ?: return
-        val hasTrans = currentTranslations().containsKey(pos)
+        if (pos !in lyricLines.indices) return
+        if (asrRunning && asrLiveUri == lastSong?.uri?.toString()) {
+            toast("当前显示识别草稿，请在完成或取消后编辑")
+            return
+        }
+        val translations = currentTranslations()
+        val hasTrans = !translations[pos].isNullOrBlank()
         val labels = mutableListOf<String>()
         val actions = mutableListOf<() -> Unit>()
 
@@ -3831,6 +3899,22 @@ class MainActivity : AppCompatActivity() {
         )
         actions.add { retranslateLine(pos) }
 
+        val song = lastSong
+        if (song != null && translationProvider() == TranslationProvider.LOCAL) {
+            val key = song.uri.toString()
+            val undo = LocalMtPairUndo.find(key, lastLyricName, pos, lyricLines, translations)
+            if (undo != null) {
+                labels.add("撤销两行合译")
+                actions.add { showLocalMtPair(song, undo, undoing = true) }
+            } else {
+                val pair = LocalMtPair.suggest(key, lastLyricName, pos, lyricLines, translations)
+                if (pair != null) {
+                    labels.add("与下一行一起翻译（预览）")
+                    actions.add { showLocalMtPair(song, pair) }
+                }
+            }
+        }
+
         AccentDialogBuilder(this)
             .setTitle(R.string.lyric_edit_title)
             .setItems(labels.toTypedArray()) { _, which ->
@@ -3840,6 +3924,96 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
+    }
+
+    private fun showLocalMtPair(song: Song, pair: LocalMtPair, undoing: Boolean = false) {
+        val pos = pair.pos
+        fun stillCurrent(): Boolean {
+            if (isFinishing || isDestroyed) return false
+            if (translating || asrRunning) {
+                toast(getString(if (translating) R.string.trans_busy else R.string.asr_busy_running))
+                return false
+            }
+            if (translationProvider() == TranslationProvider.LOCAL && lastSong?.uri == song.uri &&
+                lastLyricName == pair.source) {
+                val values = currentTranslations()
+                if (undoing) {
+                    if (LocalMtPairUndo.find(pair.songKey, pair.source, pos, lyricLines, values) == pair) return true
+                } else if (pair.matches(lyricLines, values)) return true
+            }
+            toast("歌曲、歌词或译文已变化，请重新长按")
+            return false
+        }
+        if (!stillCurrent()) return
+        if (undoing) {
+            val first = pair.oldFirst ?: "（无译文）"
+            val second = pair.oldSecond ?: "（无译文）"
+            AccentDialogBuilder(this)
+                .setTitle("撤销两行合译？")
+                .setMessage("恢复合译前的两行译文\n\n$first\n$second")
+                .setPositiveButton("撤销合译") { _, _ ->
+                    if (stillCurrent()) {
+                        saveTranslatedPair(song, pos, pair.oldFirst, pair.oldSecond)
+                        LocalMtPairUndo.forget(pair)
+                        toast("已恢复合译前的状态")
+                    }
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+            return
+        }
+        if (!hasTranslationConfig()) {
+            toast("请先在翻译设置中下载本地模型")
+            return
+        }
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val cfg = translationConfig { cancelled.get() }
+        val progress = AccentDialogBuilder(this)
+            .setMessage("正在本地生成逐行译文和合译…")
+            .setNegativeButton(R.string.cancel) { _, _ -> cancelled.set(true) }
+            .setOnCancelListener { cancelled.set(true) }
+            .show()
+        Thread {
+            val result = try {
+                LocalMtEngine.translate(pair.inputs(), cfg)
+            } catch (_: Exception) {
+                EngineTranslationResult(emptyMap(), "本地翻译失败，请稍后再试")
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed || cancelled.get() || !progress.isShowing) return@runOnUiThread
+                progress.dismiss()
+                if (!stillCurrent()) return@runOnUiThread
+                val rows = result.translations
+                val combined = rows[2].orEmpty().trim()
+                val warning = result.error ?: pair.warning(rows)
+                val message = buildString {
+                    appendLine("逐行对照")
+                    appendLine(pair.first.text)
+                    appendLine(pair.oldFirst ?: rows[0] ?: "（暂无译文）")
+                    appendLine(pair.second.text)
+                    appendLine(pair.oldSecond ?: rows[1] ?: "（暂无译文）")
+                    appendLine("\n两行合译")
+                    appendLine(combined.ifBlank { "（暂无译文）" })
+                    append("\n")
+                    append(warning ?: "采用后会替换这两行的译文，只在第一行显示。原文和时间不变。本次运行可长按任一行撤销。")
+                }
+                val dialog = AccentDialogBuilder(this)
+                    .setTitle("本地合译预览")
+                    .setMessage(message)
+                    .setNegativeButton(if (warning == null) "取消" else "关闭", null)
+                if (warning == null) {
+                    dialog.setPositiveButton("采用合译") { _, _ ->
+                        if (stillCurrent()) {
+                            saveTranslatedPair(song, pos, combined, "")
+                            LocalMtPairUndo.remember(pair, combined)
+                            transFailedLines = transFailedLines.filterNot { it.first == pos || it.first == pos + 1 }
+                            toast("已合译，长按任一行可撤销")
+                        }
+                    }
+                }
+                dialog.show()
+            }
+        }.start()
     }
 
     /**
@@ -3893,85 +4067,96 @@ class MainActivity : AppCompatActivity() {
                 )
             )
         }
-        AccentDialogBuilder(this)
+        val dialog = AccentDialogBuilder(this)
             .setTitle(if (isTranslation) R.string.lyric_edit_translation else R.string.lyric_edit_original)
             .setView(box)
-            .setPositiveButton(R.string.ok) { _, _ ->
-                val text = et.text.toString().trim()
-                if (isTranslation) saveTranslatedLine(song, pos, text)
-                else saveOriginalLine(song, pos, line, text)
-            }
             .setNegativeButton(R.string.cancel, null)
-            .show()
+        if (isTranslation) {
+            dialog.setPositiveButton(R.string.ok) { _, _ ->
+                if (lastSong?.uri != song.uri || lyricLines.getOrNull(pos) != line) {
+                    toast("歌曲或歌词已更新，请重新选择")
+                } else saveTranslatedLine(song, pos, et.text.toString().trim())
+            }.show()
+        } else {
+            withLyricSource(song) { store, source ->
+                if (source == null) {
+                    toast("无法确认当前歌词文件，请刷新曲库或检查授权")
+                    return@withLyricSource
+                }
+                if (!source.writable) dialog.setMessage("文件只读或由同名音频共用，修改将另存为副本。")
+                dialog.setPositiveButton(if (source.writable) "保存" else "另存副本") { _, _ ->
+                    saveOriginalLine(song, pos, line, et.text.toString().trim(), store, source)
+                }.show()
+            }
+        }
     }
 
-    /** 改译文：写进译文缓存（provider → uri → 行号），留空等于删掉这一行的译文。 */
+    /** 校对结果与原文绑定，留空删除当前行译文。 */
     private fun saveTranslatedLine(song: Song, pos: Int, text: String) {
-        val uriKey = song.uri.toString()
-        val cache = translationCache.getOrPut(uriKey) { HashMap() }
-        // 空内容 = 删除这一行的译文（比「改成一个空格」更符合直觉）
-        if (text.isEmpty()) cache.remove(pos) else cache[pos] = text
-        saveTranslationCaches()
-        // 只有这首歌还是当前歌才刷界面，避免旧歌结果串进新歌（1.30 的教训）
-        if (lastSong?.uri?.toString() == uriKey) {
-            applyTranslations(cache)
-            playbackService?.reloadLyricTranslations()
-        }
+        val sheet = translationPage?.takeIf { it.uri == song.uri.toString() && pageIsCurrent(it) } ?: return
+        sheet.edit(pos, text)
+        transFailedLines = transFailedLines.filter { it.first != pos }
+        refreshTranslations(sheet)
         toast(getString(if (text.isEmpty()) R.string.trans_deleted else R.string.lyric_edit_saved))
     }
 
-    /**
-     * 改原文：写回歌词文件，然后让播放服务重读。
-     *
-     * 定位靠 [SubtitleParser.lrcEntries] —— 它给出的 `lineIndex` 是**文件里真实的行号**，
-     * 与界面上的列表在同一个解析结果里生成的，所以不存在「行号对不上改错行」的问题。
-     */
-    private fun saveOriginalLine(song: Song, pos: Int, line: SubtitleLine, text: String) {
+    private fun withLyricSource(
+        song: Song, ready: (LyricStore, LyricStore.Source?) -> Unit
+    ) {
+        if (asrRunning) {
+            toast("识别预览期间请先等待完成或取消识别")
+            return
+        }
+        val label = lastLyricName
+        val lines = lyricLines
+        val lib = library
+        val store = LyricStore(this, song.uri, savedTreeUris(), song)
+        lyricTask({
+            val ref = lib?.let { LibraryScanner.findLyric(song, it.lyrics) }
+            val source = runCatching { store.source(label, ref) }.getOrNull()
+            if (source != null) {
+                val extra = LyricOffset.load(this, song.uri.toString())
+                check(LyricOffset.applyToLines(SubtitleParser.parse(source.text), extra) == lines) {
+                    "歌词已变化，请刷新后重试"
+                }
+            }
+            source
+        }) { source ->
+            if (!asrRunning && lastSong?.uri == song.uri && lastLyricName == label && lyricLines == lines) {
+                ready(store, source)
+            }
+        }
+    }
+
+    private fun saveOriginalLine(
+        song: Song, pos: Int, line: SubtitleLine, text: String,
+        store: LyricStore, source: LyricStore.Source
+    ) {
         if (text.isEmpty()) {
             toast(getString(R.string.lyric_edit_empty))
             return
         }
-        val songKey = song.uri.toString()
-        Thread {
-            var okWritten = false
-            var errRes: String? = null
-            try {
-                val src = readLyricSourceText(song)
-                if (src == null) {
-                    // 走到这里说明**真的找不到源文件**（内嵌/非 lrc 已在弹框前拦下）。
-                    // 原来这里也弹「来自内嵌标签」，属于误导 —— 见 [LyricEditRules.Reason]。
-                    runOnUiThread { toast(getString(R.string.lyric_edit_no_source)) }
-                    return@Thread
-                }
-                val entries = SubtitleParser.lrcEntries(src)
-                val idx = LyricEditRules.findEntry(entries, line.startMs, line.text)
-                if (idx < 0) {
-                    runOnUiThread { toast(getString(R.string.lyric_edit_failed)) }
-                    return@Thread
-                }
-                when (val r = LyricEditRules.replaceLineAt(src, entries[idx].lineIndex, text)) {
-                    is LyricEditRules.Result.Ok -> okWritten = writeLyricSourceText(song, r.text)
-                    is LyricEditRules.Result.NotALyricLine ->
-                        errRes = getString(R.string.lyric_edit_failed)
-                }
-            } catch (e: Exception) {
-                PlaybackLog.log("lyric edit THREW: ${e.javaClass.simpleName}: ${e.message}")
-                errRes = getString(R.string.lyric_edit_failed)
+        lyricTask({
+            val src = source.text
+            val entries = SubtitleParser.lrcEntries(SubtitleParser.normalizeBrackets(src))
+            val entry = entries.getOrNull(pos)
+            val extra = LyricOffset.load(this, song.uri.toString())
+            check(entry != null && entry.startMs + extra == line.startMs && entry.text == line.text) {
+                "歌词位置已变化，请重新选择这一行"
             }
-            runOnUiThread {
-                when {
-                    errRes != null -> toast(errRes!!)
-                    !okWritten -> toast(getString(R.string.lyric_edit_failed))
-                    else -> {
-                        // 文件已改：让服务重读并重推歌词，否则进度回调仍用旧列表算高亮
-                        if (playbackService?.currentSongSafe()?.uri?.toString() == songKey) {
-                            playbackService?.reloadCurrentLyric()
-                        }
-                        toast(getString(R.string.lyric_edit_saved))
-                    }
-                }
+            val edited = LyricEditRules.replaceLineAt(src, entry.lineIndex, text)
+            check(edited is LyricEditRules.Result.Ok) { "无法定位原文，已保留原稿" }
+            val bytes = edited.text.toByteArray()
+            if (source.writable) {
+                store.replace(source, bytes)
+                getString(R.string.lyric_edit_saved)
+            } else "已另存到${store.copy(bytes)}"
+        }) { message ->
+            if (source.writable && playbackService?.currentSongSafe()?.uri == song.uri) {
+                playbackService?.reloadCurrentLyric()
             }
-        }.start()
+            toast(message)
+        }
     }
 
     /**
@@ -3982,7 +4167,7 @@ class MainActivity : AppCompatActivity() {
      */
     private fun retranslateLine(pos: Int) {
         val line = lyricLines.getOrNull(pos) ?: return
-        val song = lastSong ?: return
+        if (lastSong == null) return
         if (!hasTranslationConfig()) {
             toast(getString(R.string.trans_no_key))
             showTransSettingsDialog()
@@ -3993,10 +4178,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (line.text.isBlank()) return
+        val sheet = translationPage ?: return
         translating = true
         btnTranslate.isEnabled = false
         btnTranslate.text = getString(R.string.translating)
-        val uriKey = song.uri.toString()
         val payload = listOf(pos to line.text)
         val engine = translationEngine()
         val cfg = translationConfig()
@@ -4017,13 +4202,9 @@ class MainActivity : AppCompatActivity() {
                     toast(getString(R.string.lyric_retranslate_failed, result.error ?: ""))
                     return@runOnUiThread
                 }
-                val cache = translationCache.getOrPut(uriKey) { HashMap() }
-                cache[pos] = got
-                saveTranslationCaches()
-                if (lastSong?.uri?.toString() == uriKey) {
-                    applyTranslations(cache)
-                    playbackService?.reloadLyricTranslations()
-                }
+                if (!pageIsCurrent(sheet)) return@runOnUiThread
+                sheet.merge(mapOf(pos to got), replace = true)
+                refreshTranslations(sheet)
                 // 该行原先在失败表里的话要移出去，否则下次整首翻译会再翻一遍
                 transFailedLines = transFailedLines.filter { it.first != pos }
                 toast(getString(R.string.lyric_retranslate_ok))
@@ -4048,7 +4229,26 @@ class MainActivity : AppCompatActivity() {
     private var lyricsFullscreen = false
 
     /** 进入/退出歌词全屏；退出入口是返回键与右下角浮动按钮。 */
+    private fun showLyricOrigin() {
+        val name = lastLyricName
+        val label = when {
+            lastSong == null -> "暂无歌曲"
+            asrRunning && lastSong?.uri?.toString() == asrLiveUri -> "正在识别"
+            playbackService?.lyricsLoading() == true -> "正在读取歌词"
+            name == LyricSourceRules.EMBEDDED_LABEL -> "内嵌歌词 · 只读"
+            name == "识别歌词" -> "识别歌词 · 本机"
+            name.isNullOrBlank() -> "暂无歌词"
+            else -> "外置 " + name.substringAfterLast('.', "字幕").uppercase(Locale.ROOT)
+        }
+        findViewById<TextView>(R.id.lyricOrigin).apply {
+            isEnabled = lastSong != null
+            text = if (isEnabled) "$label  ·  草稿与备份  ›" else label
+            contentDescription = listOfNotNull(name, text.toString()).distinct().joinToString("，")
+        }
+    }
+
     private fun setLyricsFullscreen(on: Boolean) {
+        findViewById<View>(R.id.lyricOrigin).visibility = if (on) View.GONE else View.VISIBLE
         lyricsFullscreen = on
         findViewById<View>(R.id.lyricsHeaderRow).visibility =
             if (on) View.GONE else View.VISIBLE
@@ -4081,15 +4281,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * 当前歌的歌词译文（行号 → 译文）；没翻译过返回空表（3.0.6）。
-     *
-     * 译文缓存按「provider → uri → 行号」三层存，这里取当前 provider + 当前歌那一层。
-     */
-    private fun currentTranslations(): Map<Int, String> {
-        val uri = lastSong?.uri?.toString() ?: return emptyMap()
-        return translationCache[uri] ?: emptyMap()
-    }
+    private fun currentTranslations(): Map<Int, String> = visibleTranslations
 
     /**
      * 播放页中间那行：原文 + 译文两行（3.0.6）。
@@ -4098,7 +4290,7 @@ class MainActivity : AppCompatActivity() {
      * 感觉着实鸡肋啊，加个开关或者显示翻译后的歌词就好了」。
      *
      * 根因不是缺开关 —— 译文一直只给了**歌词页**的 LyricAdapter，
-     * 播放页这行和沉浸歌词压根没查过 [translationCache]。这里补上。
+     * 播放页这行和沉浸歌词压根没查过译文缓存。这里补上。
      *
      * 有译文就显示（不必再要一个开关）：翻译本身已经是用户主动点的动作，
      * 翻完了却看不到等于白点。
@@ -4129,6 +4321,7 @@ class MainActivity : AppCompatActivity() {
      * 以前只刷第一个，所以粉丝看到的永远是「翻译好了但还是日语」。
      */
     private fun applyTranslations(map: Map<Int, String>) {
+        visibleTranslations = map
         lyricAdapter.setTranslations(map)
         updateNowLyric(currentLyricHighlight)
     }
@@ -4904,6 +5097,106 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun scanFolderLabel(root: Uri): String {
+        val id = runCatching { DocumentsContract.getTreeDocumentId(root) }.getOrNull()
+            ?: return root.toString()
+        val volume = id.substringBefore(':')
+        val storage = when {
+            root.authority != "com.android.externalstorage.documents" -> return "${root.authority} / $id"
+            volume == "primary" -> getString(R.string.scan_folder_internal)
+            else -> volume
+        }
+        val path = id.substringAfter(':', "").trim('/')
+        return if (path.isEmpty()) storage else "$storage / $path"
+    }
+
+    private fun showScanFoldersDialog() {
+        val roots = savedTreeUris()
+        val builder = AccentDialogBuilder(this)
+            .setTitle(R.string.manage_scan_folders)
+            .setNegativeButton(R.string.close, null)
+        if (roots.isEmpty()) {
+            builder.setMessage(R.string.manage_scan_folders_empty).show()
+            return
+        }
+        val content = layoutInflater.inflate(R.layout.dialog_scan_folders, null)
+        val rows = content.findViewById<android.widget.LinearLayout>(R.id.scanFolderRows)
+        val dialog = builder.setView(content)
+            .setNeutralButton(R.string.remove_scan_folders_all, null)
+            .create()
+
+        fun confirmRemoval(root: Uri?) {
+            val message = if (root == null) {
+                getString(R.string.remove_scan_folders_confirm, roots.size)
+            } else {
+                getString(R.string.remove_scan_folder_confirm, scanFolderLabel(root))
+            }
+            val action = if (root == null) R.string.remove_scan_folders_all else R.string.remove_scan_folder
+            AccentDialogBuilder(this)
+                .setTitle(R.string.manage_scan_folders)
+                .setMessage(message)
+                .setNegativeButton(R.string.cancel, null)
+                .setPositiveButton(action) { _, _ ->
+                    // 歌手加载完成也会把旧库的数据写回列表。
+                    if (scanning || cacheLoading || artistLoading) {
+                        toast(getString(R.string.manage_scan_folders_busy))
+                        return@setPositiveButton
+                    }
+                    dialog.dismiss()
+                    if (savedTreeUris() != roots) {
+                        showScanFoldersDialog()
+                        return@setPositiveButton
+                    }
+                    val remaining = if (root == null) emptyList() else roots.filterNot { it == root }
+                    applyScanFolderRemoval(remaining)
+                }
+                .show()
+        }
+
+        for (root in roots) {
+            val row = layoutInflater.inflate(R.layout.item_scan_folder, rows, false)
+            val path = scanFolderLabel(root)
+            row.findViewById<TextView>(R.id.txtScanFolderPath).text = path
+            row.findViewById<Button>(R.id.btnRemoveScanFolder).apply {
+                contentDescription = getString(R.string.remove_scan_folder_named, path)
+                setOnClickListener { confirmRemoval(root) }
+            }
+            rows.addView(row)
+        }
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { confirmRemoval(null) }
+    }
+
+    private fun applyScanFolderRemoval(remaining: List<Uri>) {
+        val editor = prefs.edit().remove(KEY_TREE)
+        if (remaining.isEmpty()) editor.remove(KEY_TREES)
+        else editor.putString(KEY_TREES, remaining.joinToString(","))
+        editor.apply()
+        LibraryCache.clearAsync(applicationContext)
+
+        // 先清掉旧库，避免剩余目录为空或扫描失败时仍能从旧列表进入已移除的歌曲。
+        fullLibrary = null
+        library = null
+        if (segArtistsShown()) showSegment(true)
+        onLibraryReady()
+        discoverSongs = emptyList()
+        discoverAdapter.submit(emptyList())
+        findViewById<View>(R.id.discoverPrimary).visibility = View.GONE
+        findViewById<View>(R.id.txtDiscoverMore).visibility = View.GONE
+        updateDiscoverSubtitle()
+        etSearch.setText("")
+        currentSongs = emptyList()
+        songAdapter.submit(emptyList())
+        favoriteSongs = emptyList()
+        favoritesAdapter.submit(emptyList())
+        refreshPlaylistsPage()
+        refreshVideoList()
+        queueSourcePage = null
+
+        if (remaining.isEmpty()) toast(getString(R.string.scan_folders_removed))
+        else scanLibrary()
+    }
+
     private fun showSettingsDialog() {
         val view = layoutInflater.inflate(R.layout.settings_dialog, null)
         // 弹窗不在 Activity view tree 内，单独应用主题色（BtnStyle 按钮背景）
@@ -5188,7 +5481,16 @@ class MainActivity : AppCompatActivity() {
             if (treeUri() == null) {
                 treePicker.launch(null)
             } else {
-                scanLibrary()
+                AccentDialogBuilder(this)
+                    .setTitle("重新扫描音乐库")
+                    .setItems(arrayOf(
+                        "快速扫描 · 复用未变化文件的标签",
+                        "强制重建 · 重新读取所有歌名和歌手（较慢）"
+                    )) { _, which ->
+                        if (which == 0) scanLibrary() else startLibraryScan(silent = false, force = true)
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
             }
         }
         view.findViewById<Button>(R.id.btnChangeFolder).setOnClickListener {
@@ -5200,16 +5502,11 @@ class MainActivity : AppCompatActivity() {
             settingsDialog?.dismiss()
             startScanAll()
         }
-        // 长按「添加扫描文件夹」：清除全部已添加根，回到空库（下次可重新添加）
+        view.findViewById<Button>(R.id.btnManageFolders).setOnClickListener {
+            showScanFoldersDialog()
+        }
         view.findViewById<Button>(R.id.btnChangeFolder).setOnLongClickListener {
-            prefs.edit()
-                .remove(KEY_TREES)
-                .remove(KEY_TREE)
-                .apply()
-            // 两份都要清：只清可见库会让「隐藏名单仍生效于一份空库」这种状态残留
-            fullLibrary = null
-            library = null
-            toast("已清除全部扫描文件夹")
+            showScanFoldersDialog()
             true
         }
         view.findViewById<Button>(R.id.btnAsrEntry).setOnClickListener {
@@ -5915,6 +6212,10 @@ class MainActivity : AppCompatActivity() {
                         .putString(KEY_TRANS_MODEL, model)
                         .apply()
                 }
+                transFailedLines = emptyList()
+                bindTranslationPage(lastSong, lyricLines)
+                applyTranslations(visibleTranslations)
+                playbackService?.reloadLyricTranslations()
                 toast(getString(R.string.trans_saved))
             }
             .setNegativeButton(R.string.cancel, null)
@@ -7245,7 +7546,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun translateCurrentLyric() {
+    private fun translateCurrentLyric(skipOld: Boolean = false) {
         val lines = lyricLines
         if (lines.isEmpty()) {
             toast(getString(R.string.no_lyric))
@@ -7254,6 +7555,23 @@ class MainActivity : AppCompatActivity() {
         if (!hasTranslationConfig()) {
             toast(getString(R.string.trans_no_key))
             showTransSettingsDialog()
+            return
+        }
+        if (asrRunning) { toast(getString(R.string.asr_busy_running)); return }
+        val sheet = translationPage ?: return
+        if (!pageIsCurrent(sheet)) return
+        if (!skipOld && sheet.previous().any { (i, _) -> i in lines.indices && i !in visibleTranslations }) {
+            AccentDialogBuilder(this)
+                .setTitle("找到了旧版译文")
+                .setMessage("旧版只记录了行号。可先核对并沿用，避免重复翻译。重新翻译仍会保留旧稿。")
+                .setPositiveButton("核对旧译文") { _, _ ->
+                    if (pageIsCurrent(sheet)) showPreviousTranslations(sheet)
+                }
+                .setNeutralButton("重新翻译") { _, _ ->
+                    if (pageIsCurrent(sheet)) translateCurrentLyric(skipOld = true)
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
             return
         }
         val engine = translationEngine()
@@ -7265,8 +7583,7 @@ class MainActivity : AppCompatActivity() {
         btnTranslate.isEnabled = false
         btnTranslate.text = getString(R.string.translating)
 
-        val reqKey = lastSong?.uri?.toString() ?: ""
-        val cache = translationCache.getOrPut(reqKey) { HashMap() }
+        val cache = sheet.view()
         val toTranslate = if (transFailedLines.isNotEmpty()) {
             transFailedLines
         } else {
@@ -7310,14 +7627,12 @@ class MainActivity : AppCompatActivity() {
                 // 翻译结束必须收起状态行：它同时是「生成歌词」按钮的置灰开关（见 asrStatusRowVisible），
                 // 不收起来就会留下一行「正在翻译… 451/451」的残影、且「生成歌词」再也点不动（粉丝反馈）
                 if (!asrRunning) asrStatusRowVisible(false)
-                // 译文永远写进发起请求那首歌的缓存（reqKey），与当前播放哪首无关
-                cache.putAll(result.translations)
-                saveTranslationCaches()
+                // 返回结果与请求时的歌曲、服务和歌词快照绑定。
+                sheet.merge(result.translations)
                 // 只有请求发起时的歌仍是当前歌，才刷新界面状态，避免旧歌数据串进新歌（1.30）
-                if (lastSong?.uri?.toString() == reqKey) {
+                if (pageIsCurrent(sheet)) {
                     transFailedLines = toTranslate.filter { it.first !in result.translations }
-                    applyTranslations(translationCache[reqKey] ?: emptyMap())
-                    playbackService?.reloadLyricTranslations()
+                    refreshTranslations(sheet)
                     when {
                         cancelled -> toast(
                             if (result.translations.isEmpty()) getString(R.string.trans_cancelled)
@@ -7365,7 +7680,7 @@ class MainActivity : AppCompatActivity() {
             toast(getString(R.string.trans_none))
             return
         }
-        val hasTrans = !translationCache[song.uri.toString()].isNullOrEmpty()
+        val hasTrans = visibleTranslations.isNotEmpty()
         val labels = mutableListOf<String>()
         val actions = mutableListOf<() -> Unit>()
         // 没有译文时只给「只导原文」，导译文/双语出来是空的
@@ -7377,7 +7692,12 @@ class MainActivity : AppCompatActivity() {
         }
         labels.add(getString(R.string.trans_export_original))
         actions.add { exportLyric(LyricExportRules.Mode.ORIGINAL) }
-        if (hasTrans) {
+        val sheet = translationPage
+        if (sheet != null && sheet.hasHistory()) {
+            labels.add("查看历史译文")
+            actions.add { showPreviousTranslations(sheet) }
+        }
+        if (hasTrans || sheet?.hasHistory() == true) {
             labels.add(getString(R.string.delete))
             actions.add { deleteCurrentTranslation() }
         }
@@ -7390,58 +7710,62 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    /**
-     * 把当前歌词（按 [mode]）导出到音频同目录（3.0.8）。
-     *
-     * 复用 [SpeechRecManager.saveLrcNextToAudio] 那套落盘通道 —— 它已经处理好了
-     * SAF 目录查找、同名复用（不会产生 `lrc(1)/(2)` 垃圾）、无权限时退回应用内目录。
-     * 文件名按模式加后缀：`歌名.双语.lrc` / `歌名.译文.lrc` / `歌名.lrc`，
-     * 这样导双语不会把原来那份原文 lrc 覆盖掉。
-     */
+    /** 在后台导出快照，已有同名文件时另存副本。 */
     private fun exportLyric(mode: LyricExportRules.Mode) {
         val song = lastSong ?: return
-        val trans = translationCache[song.uri.toString()] ?: emptyMap()
+        val trans = visibleTranslations
         if (lyricLines.isEmpty()) {
             toast(getString(R.string.lyric_no_time))
             return
         }
-        if (!LyricExportRules.hasContent(lyricLines, trans, mode)) {
-            toast(getString(R.string.trans_none))
-            return
+        val lines = lyricLines.toList()
+        val trees = savedTreeUris()
+        lyricTask({
+            check(LyricExportRules.hasContent(lines, trans, mode)) { getString(R.string.trans_none) }
+            SpeechRecManager.saveLrcNextToAudio(
+                this, song.uri, trees, LyricExportRules.build(lines, trans, mode),
+                LyricExportRules.fileNameSuffix(mode)
+            )
+        }) { where ->
+            if (where != null) toast(getString(R.string.trans_export_done, where))
+            else toast(getString(R.string.trans_export_failed))
         }
-        val content = LyricExportRules.build(lyricLines, trans, mode)
-        val where = SpeechRecManager.saveLrcNextToAudio(
-            this,
-            song.uri,
-            savedTreeUris(),
-            content,
-            LyricExportRules.fileNameSuffix(mode)
-        )
-        if (where != null) {
-            toast(getString(R.string.trans_export_done, where))
-        } else {
-            toast(getString(R.string.trans_export_failed))
+    }
+
+    private fun showPreviousTranslations(sheet: TranslationVault.Page) {
+        val old = sheet.previous()
+        val rows = old.toSortedMap().map { (i,t) -> "原第 ${i+1} 行 · $t" } + sheet.history()
+        if (rows.isEmpty()) return
+        val dialog = AccentDialogBuilder(this)
+            .setTitle(if (old.isEmpty()) "历史译文 · 点按复制" else "旧版译文 · 请先核对行号")
+            .setItems(rows.toTypedArray()) { _, i ->
+                val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("译文", rows[i]))
+                toast("已复制")
+            }
+            .setNegativeButton(R.string.close, null)
+        if (old.isNotEmpty()) dialog.setPositiveButton("按旧行号补入空行") { _, _ ->
+            if (pageIsCurrent(sheet)) {
+                sheet.adoptPrevious()
+                refreshTranslations(sheet)
+            }
         }
+        dialog.show()
     }
 
     /** 删除当前歌曲已保存的翻译（长按翻译按钮触发，1.30）。 */
     private fun deleteCurrentTranslation() {
-        val song = lastSong ?: return
-        val uriKey = song.uri.toString()
-        if (translationCache[uriKey].isNullOrEmpty()) {
-            toast(getString(R.string.trans_none))
-            return
-        }
+        val sheet = translationPage ?: return
         AccentDialogBuilder(this)
             .setTitle(R.string.translate)
-            .setMessage(R.string.trans_delete_confirm)
+            .setMessage("删除当前翻译服务为这首歌保存的全部译文？包含历史译文和手动校对。")
             .setPositiveButton(R.string.delete) { _, _ ->
                 if (translating) {
                     toast(getString(R.string.trans_busy))
                     return@setPositiveButton
                 }
-                translationCache.remove(uriKey)
-                saveTranslationCaches()
+                if (!pageIsCurrent(sheet)) return@setPositiveButton
+                sheet.clear()
                 transFailedLines = emptyList()
                 applyTranslations(emptyMap())
                 playbackService?.reloadLyricTranslations()
@@ -7463,9 +7787,18 @@ class MainActivity : AppCompatActivity() {
             toast(getString(R.string.offset_busy_asr))
             return
         }
+        if (lyricOffsetSaving) {
+            toast("正在保存上次校准，请稍候")
+            return
+        }
+        withLyricSource(song) { store, source -> showOffsetControls(song, store, source) }
+    }
+
+    private fun showOffsetControls(song: Song, store: LyricStore, source: LyricStore.Source?) {
         lyricOffsetSong = song
         lyricOffsetExtra = LyricOffset.load(this, song.uri.toString())
-        lyricOffsetFileTag = 0
+        lyricOffsetFileTag = source?.let { SubtitleParser.detectOffset(it.text) } ?: 0
+        val writable = source != null && source.writable && LyricOffset.hasTimeTag(source.text)
 
         val txtOffset = TextView(this).apply {
             gravity = android.view.Gravity.CENTER
@@ -7502,8 +7835,7 @@ class MainActivity : AppCompatActivity() {
             addView(Button(this@MainActivity).apply {
                 text = getString(R.string.offset_reset)
                 setOnClickListener {
-                    // 清零 = 整体归零：追加层补上「负的文件标签」，随后的防抖写入会把
-                    // 文件里的 [offset:] 标签一并移除（整体偏移真正回到 0）
+                    // 整体归零，先在应用内抵消文件自带偏移。
                     lyricOffsetExtra = (0 - lyricOffsetFileTag).coerceIn(-60000, 60000)
                     applyLyricOffsetNow()
                 }
@@ -7514,7 +7846,9 @@ class MainActivity : AppCompatActivity() {
             textSize = 12f
             setTextColor(getColor(R.color.text_hint))
             setPadding(0, dp(10f), 0, 0)
-            text = getString(R.string.offset_hint)
+            text = "每次调整立即生效并记在本机。" + if (writable)
+                "点击「写入文件」会备份原稿，其他播放器也能使用这个偏移。"
+            else "当前歌词只读、来源不明或没有时间标签，仅在本机生效。"
         }
 
         val box = android.widget.LinearLayout(this).apply {
@@ -7526,32 +7860,17 @@ class MainActivity : AppCompatActivity() {
             addView(txtHint)
         }
 
-        lyricOffsetDialog = AccentDialogBuilder(this)
+        val dialog = AccentDialogBuilder(this)
             .setTitle(R.string.offset_title)
             .setView(box)
             .setNegativeButton(R.string.close, null)
-            .show()
-            .also { d -> d.setOnDismissListener { lyricOffsetLabelView = null } }
+        if (source != null && writable) {
+            dialog.setPositiveButton("写入文件") { _, _ ->
+                writeLyricOffsetToFile(song, store, source, lyricOffsetExtra)
+            }
+        }
+        dialog.show().setOnDismissListener { lyricOffsetLabelView = null }
         refreshLyricOffsetLabel()
-
-        // 后台读歌词文件：显示文件自带的 [offset:] 标签（解析器已应用，通常为 0）
-        val songKey = song.uri.toString()
-        Thread {
-            val tag = try {
-                val text = readLyricSourceText(song)
-                if (text != null) LyricOffset.detectOffsetTag(text) else 0
-            } catch (e: Exception) {
-                0
-            }
-            runOnUiThread {
-                if (lyricOffsetSong?.uri?.toString() == songKey &&
-                    lyricOffsetDialog?.isShowing == true
-                ) {
-                    lyricOffsetFileTag = tag
-                    refreshLyricOffsetLabel()
-                }
-            }
-        }.start()
     }
 
     private fun refreshLyricOffsetLabel() {
@@ -7575,178 +7894,32 @@ class MainActivity : AppCompatActivity() {
         val spd = playbackService?.currentSpeed() ?: 1f
         btnSpeed.text = if (spd == 1f) "1x" else "${spd}x"
         refreshLyricOffsetLabel()
-        scheduleLyricOffsetFileWrite(song)
     }
 
-    /** 立即生效；600ms 防抖后写回歌词文件（连点只写最后一次，不卡 UI）。 */
-    private fun scheduleLyricOffsetFileWrite(song: Song) {
-        lyricOffsetWritePending?.let { lyricOffsetWriteHandler.removeCallbacks(it) }
-        // 到点写入时的追加偏移以本次调度为准（中途切到别的歌也不串值）
-        val extraAtSchedule = lyricOffsetExtra
-        val r = Runnable { writeLyricOffsetToFile(song, extraAtSchedule) }
-        lyricOffsetWritePending = r
-        lyricOffsetWriteHandler.postDelayed(r, 600)
-    }
-
-    /**
-     * 把 追加偏移 合并写进歌词文件的 [offset:] 标签（后台线程）。
-     * 成功后应用内追加偏移清零（由文件标签接管）；写不进去（内嵌歌词/无权限）则保留在应用内。
-     */
-    private fun writeLyricOffsetToFile(song: Song, extraMs: Int) {
-        val songKey = song.uri.toString()
-        Thread {
-            var wroteOk = false
-            var unchanged = false
-            var newFileTag = 0
+    private fun writeLyricOffsetToFile(
+        song: Song, store: LyricStore, source: LyricStore.Source, extra: Int
+    ) {
+        if (extra == 0 || lyricOffsetSaving) return
+        val key = song.uri.toString()
+        lyricOffsetSaving = true
+        lyricTask({
             try {
-                val text = readLyricSourceText(song)
-                if (text != null && LyricOffset.hasTimeTag(text)) {
-                    newFileTag = LyricOffset.detectOffsetTag(text) + extraMs
-                    val newText = LyricOffset.buildLrcWithOffset(text, newFileTag)
-                    unchanged = newText == text
-                    if (!unchanged) {
-                        wroteOk = writeLyricSourceText(song, newText)
-                    }
-                    // 写成功立刻清掉追加偏移（文件标签从此接管），把「文件+应用内双重偏移」
-                    // 的时间窗口压到最小（进程在两步之间被杀才会出现双重偏移）
-                    if (wroteOk || unchanged) {
-                        try { LyricOffset.save(this@MainActivity, songKey, 0) } catch (e: Exception) { }
-                    }
+                check(LyricOffset.load(this, key) == extra) { "偏移已变化，请重新校准" }
+                val tag = SubtitleParser.detectOffset(source.text) + extra
+                val next = LyricOffset.buildLrcWithOffset(source.text, tag)
+                check(SubtitleParser.parse(next) ==
+                    LyricOffset.applyToLines(SubtitleParser.parse(source.text), extra)) {
+                    "文件时间标签格式特殊，已保留本机校准"
                 }
-            } catch (e: Exception) {
-                wroteOk = false
+                store.replace(source, next.toByteArray())
+                LyricOffset.save(this, key, 0)
+            } finally {
+                lyricOffsetSaving = false
             }
-            runOnUiThread {
-                if (wroteOk || unchanged) {
-                    lyricOffsetExtra = 0
-                    if (lyricOffsetSong?.uri?.toString() == songKey) {
-                        lyricOffsetFileTag = newFileTag
-                        refreshLyricOffsetLabel()
-                    }
-                    toast(getString(R.string.offset_saved_file))
-                } else {
-                    toast(getString(R.string.offset_in_app_only))
-                }
-            }
-        }.start()
-    }
-
-    /** 读出本歌歌词源文本：外置 .lrc（与播放同一匹配规则）优先，其次应用内识别兜底。 */
-    private fun readLyricSourceText(song: Song): String? {
-        val stem = song.fileStem.ifBlank {
-            song.uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: ""
+        }) {
+            if (playbackService?.currentSongSafe()?.uri == song.uri) playbackService?.reloadCurrentLyric()
+            toast(getString(R.string.offset_saved_file))
         }
-        val ref = library?.let { LibraryScanner.findLyric(song, it.lyrics) }
-        if (ref != null && ref.displayName.endsWith(".lrc", true)) {
-            val bytes = contentResolver.openInputStream(ref.uri)?.use { it.readBytes() }
-            if (bytes != null && bytes.isNotEmpty()) return LyricOffset.decodeLrcText(bytes)
-        }
-        if (stem.isNotBlank()) {
-            val f = java.io.File(filesDir, "asr_lrc/$stem.lrc")
-            if (f.exists()) return LyricOffset.decodeLrcText(f.readBytes())
-        }
-        // 3.1.6：曲库索引里**没有**这首歌的歌词 → 直接问音频同目录。
-        //
-        // 补的是 ASR 刚写完、索引还没刷新那段空窗期（`rescanFolderForAsr` 是异步的）。
-        // 粉丝「载着余晖的小船」反馈的「改不了原文」正是撞在这里 ——
-        // 旧版还会把这种情况误报成「来自内嵌标签」。
-        //
-        // 只在 ref == null 时启用：索引里明明有歌词（哪怕是 vtt）说明数据源是清楚的，
-        // 这时绕过索引去找别的 .lrc 反而可能改到一份没在显示的歌词。
-        if (ref == null) {
-            findSiblingLrc(song, stem)?.let { sibling ->
-                val bytes = contentResolver.openInputStream(sibling)?.use { it.readBytes() }
-                if (bytes != null && bytes.isNotEmpty()) return LyricOffset.decodeLrcText(bytes)
-            }
-        }
-        return null
-    }
-
-    /**
-     * 音频同目录里的同名 `.lrc`（SAF 直查，绕过曲库索引）。
-     *
-     * 与 [SpeechRecManager] 建 lrc 目标时用的是同一套 SAF 定位思路：
-     * 按 tree → 父目录 → 同名列名匹配。区别是这里只查、不建。
-     *
-     * 调用方都是后台线程（编辑保存 / 偏移写入 / 偏移标签刷新），
-     * 目录列举的几十毫秒不会卡界面。
-     */
-    private fun findSiblingLrc(song: Song, stem: String): Uri? {
-        if (stem.isBlank()) return null
-        val docId = try {
-            DocumentsContract.getDocumentId(song.uri)
-        } catch (e: Exception) {
-            return null
-        }
-        val target = "$stem.lrc"
-        for (tree in savedTreeUris()) {
-            try {
-                val treeDocId = DocumentsContract.getTreeDocumentId(tree)
-                if (docId != treeDocId && !docId.startsWith("$treeDocId/")) continue
-                val parentDocId = if (docId.contains('/')) docId.substringBeforeLast('/') else treeDocId
-                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentDocId)
-                contentResolver.query(
-                    childrenUri,
-                    arrayOf(
-                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                        DocumentsContract.Document.COLUMN_DISPLAY_NAME
-                    ),
-                    null, null, null
-                )?.use { c ->
-                    while (c.moveToNext()) {
-                        val name = c.getString(1) ?: continue
-                        if (name.equals(target, ignoreCase = true)) {
-                            return DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0))
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                // 这个 tree 不可用（权限被撤 / 已被删）就试下一个
-            }
-        }
-        return null
-    }
-
-    /** 整串覆写歌词源文件（先拿到输出流再写入，内容已在内存备好）。 */
-    private fun writeLyricSourceText(song: Song, text: String): Boolean {
-        val stem = song.fileStem.ifBlank {
-            song.uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: ""
-        }
-        val ref = library?.let { LibraryScanner.findLyric(song, it.lyrics) }
-        if (ref != null && ref.displayName.endsWith(".lrc", true)) {
-            try {
-                val os = contentResolver.openOutputStream(ref.uri)
-                if (os != null) {
-                    os.use { it.write(text.toByteArray(Charsets.UTF_8)) }
-                    return true
-                }
-            } catch (e: Exception) {
-            }
-        }
-        if (stem.isNotBlank()) {
-            val f = java.io.File(filesDir, "asr_lrc/$stem.lrc")
-            if (f.exists()) {
-                return try {
-                    f.writeText(text)
-                    true
-                } catch (e: Exception) {
-                    false
-                }
-            }
-        }
-        // 3.1.6：与 [readLyricSourceText] 对应 —— 索引里没有时写回音频同目录，
-        // 否则「读得到、写不回去」会退化成保存失败。
-        if (ref == null) {
-            val sibling = findSiblingLrc(song, stem) ?: return false
-            return try {
-                contentResolver.openOutputStream(sibling)?.use {
-                    it.write(text.toByteArray(Charsets.UTF_8))
-                } != null
-            } catch (e: Exception) {
-                false
-            }
-        }
-        return false
     }
 
     /**
@@ -7758,8 +7931,7 @@ class MainActivity : AppCompatActivity() {
         if (song == null || lines.isEmpty()) return
         if (translating) return
         if (!hasTranslationConfig()) return
-        val uriKey = song.uri.toString()
-        if (translationCache.containsKey(uriKey)) return
+        if (asrRunning || translationPage?.hasHistory() != false) return
         if (LyricTranslator.isChinesePrimarily(lines)) return
         translateCurrentLyric()
     }
@@ -8169,7 +8341,7 @@ class MainActivity : AppCompatActivity() {
                 val builder = AccentDialogBuilder(this)
                     .setTitle(R.string.asr_gen_short)
                 if (script != null) {
-                    builder.setMessage(R.string.asr_script_found)
+                    builder.setMessage(getString(R.string.asr_script_found) + "\n\n先保存独立草稿，完成后再确认是否替换已有歌词。")
                         .setPositiveButton(R.string.asr_use_script) { _, _ ->
                             PlaybackLog.log("asr confirm: use script")
                             startAsrTranscribe(song.uri, script)
@@ -8180,7 +8352,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         .setNegativeButton(R.string.cancel, null)
                 } else {
-                    builder.setMessage(R.string.asr_gen_confirm)
+                    builder.setMessage("为《${song.title}》生成歌词？\n\n识别结果逐段保存为草稿，取消后仍可从歌词来源处恢复。已有歌词会在完成后询问是否替换。")
                         .setPositiveButton(R.string.ok) { _, _ ->
                             PlaybackLog.log("asr confirm: ok")
                             startAsrTranscribe(song.uri, null)
@@ -8215,13 +8387,127 @@ class MainActivity : AppCompatActivity() {
      */
     private fun updateLyricsEmpty() {
         if (!::lyricsEmpty.isInitialized) return
-        val empty = lyricLines.isEmpty() && !asrRunning
+        showLyricOrigin()
+        val empty = lyricLines.isEmpty() && !asrRunning && playbackService?.lyricsLoading() != true
         lyricsEmpty.visibility = if (empty) View.VISIBLE else View.GONE
     }
 
     private fun updateAsrStatus(sec: Int, total: Int, lineCount: Int) {
         runOnUiThread {
             txtAsrStatus.text = getString(R.string.asr_status_running, sec, total, lineCount)
+        }
+    }
+
+    private fun <T> lyricTask(work: () -> T, done: (T) -> Unit) {
+        Thread {
+            val result = runCatching(work)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                result.fold(done) { error ->
+                    PlaybackLog.log("lyric: ${error.javaClass.simpleName}: ${error.message}")
+                    toast(when (error) {
+                        is SecurityException -> "无法访问歌词，请检查文件夹授权"
+                        is IllegalStateException -> error.message ?: "歌词已变化，请刷新后重试"
+                        is java.io.IOException -> error.message?.takeIf { it.startsWith("写入") }
+                            ?: "无法读写歌词，请检查授权和剩余空间"
+                        else -> "歌词操作失败，请重试"
+                    })
+                }
+            }
+        }.start()
+    }
+
+    /** 可从歌词来源入口打开，即使当前歌曲还没有正式歌词。 */
+    fun showLyricRecovery(song: Song) {
+        val store = LyricStore(this, song.uri, savedTreeUris(), song)
+        lyricTask({
+            val format = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+            store.files.history().map { file ->
+                val type = when {
+                    file == store.files.legacy -> "旧版同名歌词 · 请核对归属"
+                    file.name.startsWith("draft-") -> "草稿"
+                    file.name.startsWith("backup-") -> "备份"
+                    else -> "副本"
+                }
+                file to "$type  ${format.format(java.util.Date(file.lastModified()))}"
+            }
+        }) { versions ->
+            if (versions.isEmpty()) {
+                toast("这首歌暂无草稿、备份或副本")
+                return@lyricTask
+            }
+            AccentDialogBuilder(this)
+                .setTitle("歌词恢复 · ${song.title}")
+                .setItems(versions.map { it.second }.toTypedArray()) { _, index ->
+                    val (file, label) = versions[index]
+                    reviewLyric(song, store, file, label)
+                }
+                .setNegativeButton(R.string.close, null)
+                .show()
+        }
+    }
+
+    private fun reviewLyric(
+        song: Song, store: LyricStore, file: java.io.File, label: String,
+        generated: List<LrcLine>? = null
+    ) {
+        val lib = fullLibrary
+        val embedded = lastSong?.uri == song.uri && lastLyricName == LyricSourceRules.EMBEDDED_LABEL
+        lyricTask({
+            val bytes = file.readBytes()
+            val preview = LyricOffset.decodeLrcText(bytes)
+            check(preview.isNotBlank()) { "这份歌词为空，未改动原稿" }
+            val ref = lib?.let { LibraryScanner.findLyric(song, it.lyrics) }
+            if (generated != null) store.migrateIfNeeded(lib?.allSongs)
+            Triple(bytes, preview, store.plan(ref))
+        }) { (bytes, preview, plan) ->
+            val source = plan.existing
+            val conflict = plan.conflict
+            fun save(copy: Boolean) {
+                lyricTask({
+                    when {
+                        copy -> LyricStore.Saved(store.copy(bytes), false)
+                        source != null -> {
+                            store.replace(source, bytes)
+                            LyricStore.Saved("${source.name}（原稿已备份）", source.uri != null)
+                        }
+                        else -> store.publish(bytes)
+                    }
+                }) { saved ->
+                    toast("已保存到${saved.description}")
+                    if (!copy) {
+                        if (playbackService?.currentSongSafe()?.uri == song.uri) {
+                            playbackService?.reloadCurrentLyric()
+                        }
+                        if (saved.external && source == null) rescanFolderForAsr(song.uri)
+                        val key = song.uri.toString()
+                        if (generated != null && hasTranslationConfig() && TranslationVault.open(this, key, generated.toSubtitleLines()).view().isEmpty()) {
+                            translateGeneratedLyrics(key, generated)
+                        }
+                    }
+                }
+            }
+            if (generated != null && conflict == null && !embedded) {
+                save(false)
+                return@lyricTask
+            }
+            val hint = when {
+                conflict == null && embedded -> "使用新稿会另存歌词，保留音频内嵌原文。"
+                conflict == null -> "使用后将作为《${song.title}》的歌词。"
+                source?.writable == true -> "已有「$conflict」。替换前会备份原稿，另存不影响播放。"
+                else -> "「$conflict」只读、共用或无法确认来源。可另存新稿。"
+            }
+            val dialog = AccentDialogBuilder(this)
+                .setTitle("$label · ${song.title}")
+                .setMessage("$hint\n\n$preview")
+                .setNegativeButton(if (conflict == null) "取消" else "保留原稿", null)
+                .setNeutralButton("另存新稿") { _, _ -> save(true) }
+            if (conflict == null || source?.writable == true) {
+                dialog.setPositiveButton(if (conflict == null) "使用新稿" else "替换原稿") { _, _ ->
+                    save(false)
+                }
+            }
+            dialog.show()
         }
     }
 
@@ -8239,7 +8525,7 @@ class MainActivity : AppCompatActivity() {
         // 那段以前没有任何日志，事后完全看不出崩在哪（native 崩连崩溃日志都不给）
         PlaybackLog.log("asr startAsrTranscribe uri=$uri script=${scriptText?.length ?: 0}chars")
         asrRunning = true
-        asrCancelled = false
+        generationCancelled = false
         asrLiveUri = null
         asrLiveLines = emptyList()
         // 重置逐窗翻译游标与失败计数（2.13）：本次识别从第 0 行重新开始
@@ -8250,26 +8536,29 @@ class MainActivity : AppCompatActivity() {
             asrLiveUri = uriKey
         }
         asrStatusRowVisible(true)
+        updateLyricsEmpty()
         updateAsrStatus(0, 0, 0)
         val trees = savedTreeUris()
-        PlaybackLog.log("asr trees=${trees.size}")
+        val song = lastSong?.takeIf { it.uri == uri }
+            ?: (fullLibrary ?: library)?.allSongs?.firstOrNull { it.uri == uri }
+            ?: Song(uri.lastPathSegment.orEmpty().substringAfterLast('/'), uri, "")
+        val store = LyricStore(this, uri, trees, song)
         val asrWakeLock = (getSystemService(Context.POWER_SERVICE) as android.os.PowerManager)
             .newWakeLock(
                 android.os.PowerManager.PARTIAL_WAKE_LOCK,
                 "ShiYin:AsrTranscribe"
             )
             .apply { setReferenceCounted(false) }
-        Thread {
-            try {
-                asrWakeLock.acquire()
-                PlaybackLog.log("asr wakeLock acquired -> transcribe")
-                SpeechRecManager.transcribe(
+        try {
+            asrWakeLock.acquire()
+            SpeechRecManager.transcribe(
                 this,
                 uri,
                 trees,
                 scriptText,
                 onProgress = { sec, total ->
                     runOnUiThread {
+                        if (!asrRunning || generationCancelled || isDestroyed) return@runOnUiThread
                         txtAsrStatus.text = getString(
                             R.string.asr_status_running, sec, total, asrLiveLines.size
                         )
@@ -8298,7 +8587,8 @@ class MainActivity : AppCompatActivity() {
                         val cfg = translationConfig()
                         val engine = translationEngine()
                         try {
-                            val cache = translationCache.getOrPut(uriKey) { HashMap() }
+                            val livePage = TranslationVault.open(applicationContext, uriKey, linesSoFar.toSubtitleLines())
+                            val cache = livePage.view()
                             // 增量：只取「行号 ≥ 上次已提交游标」的新增行
                             val newCount = linesSoFar.size - asrTranslatedLineCount
                             if (newCount > 0) {
@@ -8314,8 +8604,7 @@ class MainActivity : AppCompatActivity() {
                                         EngineTranslationResult(emptyMap(), "请求异常：${e.message}")
                                     }
                                     if (result.translations.isNotEmpty()) {
-                                        cache.putAll(result.translations)
-                                        saveTranslationCaches()
+                                        livePage.merge(result.translations)
                                     }
                                     // 记账：成功清空失败计数；失败累计（超限后 shouldSkipLine 拦掉）
                                     recordTranslateAttempt(uriKey, todo, result)
@@ -8330,6 +8619,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     runOnUiThread {
+                        if (!asrRunning || generationCancelled || isDestroyed) return@runOnUiThread
                         val live = uriKey == lastSong?.uri?.toString()
                         asrLiveLines = linesSoFar.map { l ->
                             SubtitleLine((l.startSec * 1000).toInt(), (l.endSec * 1000).toInt(), l.text)
@@ -8338,7 +8628,9 @@ class MainActivity : AppCompatActivity() {
                             // 边听边出：歌词列表实时替换为已识别行，跟随播放高亮
                             lyricLines = asrLiveLines
                             lyricAdapter.submit(asrLiveLines)
-                            lyricAdapter.setTranslations(translationCache[uriKey] ?: emptyMap())
+                            updateLyricsEmpty()
+                            bindTranslationPage(lastSong, lyricLines)
+                            applyTranslations(visibleTranslations)
                             val pos = playbackService?.currentPosition() ?: 0
                             val idx = asrLiveLines.indexOfLast { it.startMs <= pos }
                             currentLyricHighlight = idx
@@ -8354,71 +8646,44 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
                 },
-                isCancelled = { asrCancelled }
-            ) { ok, msg, savedWhere, lines ->
+                isCancelled = { generationCancelled || isDestroyed }
+            ) { ok, msg, draftName, lines ->
+                runCatching { if (asrWakeLock.isHeld) asrWakeLock.release() }
                 runOnUiThread {
                     asrRunning = false
-                    asrStatusRowVisible(false)
-                    // 2.16：识别结束（无论成败）都刷新一次空状态——
-                    // 若这次没识别出任何行，此时才该显示「这首歌还没有歌词」。
+                    asrLiveUri = null
+                    asrLiveLines = emptyList()
+                    if (isDestroyed || isFinishing) return@runOnUiThread
+                    if (!translating) asrStatusRowVisible(false)
+                    // 预览从未成为播放源。取消、保留原稿和另存副本都应回到原来的歌词。
+                    if (playbackService?.currentSongSafe()?.uri == uri) {
+                        playbackService?.reloadCurrentLyric()
+                    }
                     updateLyricsEmpty()
-                    PlaybackLog.log("asr transcribe ok=$ok msg=$msg saved=$savedWhere lines=${lines?.size}")
-                    if (ok) {
-                        // 3.0.1：识别完成后必须把**最终结果**直接铺到界面上。
-                        // 此前完成后界面不做任何刷新，全靠 rescanFolderForAsr → service 重新
-                        // 解析 .lrc 再推回来（refreshLyricMap → onSongChanged）；那一环只要
-                        // 没命中（扫描时序 / 歌词 key 未对齐），就会用空列表把识别过程中的
-                        // 实时字幕清掉 —— 粉丝反馈「识别过程中有字幕，识别完就没了」。
-                        if (lines != null && uriKey == lastSong?.uri?.toString()) {
-                            val finals = lines.map {
-                                SubtitleLine(
-                                    (it.startSec * 1000).toInt(),
-                                    (it.endSec * 1000).toInt(),
-                                    it.text
-                                )
-                            }
-                            asrLiveLines = finals
-                            lyricLines = finals
-                            lyricAdapter.submit(finals)
-                            lyricAdapter.setTranslations(translationCache[uriKey] ?: emptyMap())
-                            val pos = playbackService?.currentPosition() ?: 0
-                            val idx = finals.indexOfLast { it.startMs <= pos }
-                            currentLyricHighlight = idx
-                            lyricAdapter.setCurrent(idx)
-                            scrollToLyric(idx)
-                            updateNowLyric(idx)
-                            updateLyricsEmpty()
-                            PlaybackLog.log("asr finish -> ui refreshed with ${finals.size} lines")
-                        }
-                        val cfg = translationConfig()
-                        if (lines != null && translationCache[uriKey].isNullOrEmpty()) {
-                            // 兜底：逐窗翻译全部失败过，至少补一次完整翻译
-                            translateGeneratedLyrics(uriKey, lines)
-                        }
-                        // 应用内兜底时提示重选文件夹升级写权限（2.0 修复写拒绝）
-                        if (savedWhere?.contains("应用内") == true) {
-                            toast(getString(R.string.asr_done_internal, savedWhere ?: ""))
-                        } else {
-                            toast(getString(R.string.asr_done, savedWhere ?: ""))
-                        }
-                        // 只重扫所在文件夹（2.0）：秒级完成，比整库重扫快得多
-                        rescanFolderForAsr(uri)
-                        val spd = playbackService?.currentSpeed() ?: 1f
-                        btnSpeed.text = if (spd == 1f) "1x" else "${spd}x"
-                    } else if (msg == "已取消") {
-                        toast("已取消识别")
+                    if (!ok || generationCancelled || lines.isNullOrEmpty() || draftName == null) {
+                        val reason = if (generationCancelled || msg == "已取消") "已取消识别"
+                            else getString(R.string.asr_failed, msg ?: "未生成歌词")
+                        if (draftName == null) toast(reason)
+                        else AccentDialogBuilder(this)
+                            .setTitle("已保留识别草稿")
+                            .setMessage("$reason\n\n《${song.title}》已有歌词未改动。可点击歌词来源查看草稿。")
+                            .setPositiveButton("查看草稿") { _, _ -> showLyricRecovery(song) }
+                            .setNegativeButton(R.string.close, null)
+                            .show()
                     } else {
-                        toast(getString(R.string.asr_failed, msg ?: ""))
+                        lyricTask({ java.io.File(store.files.current.parentFile, draftName) }) { file ->
+                            reviewLyric(song, store, file, "识别完成 · ${lines.size} 行", lines)
+                        }
                     }
                 }
             }
-            } finally {
-                try {
-                    if (asrWakeLock.isHeld) asrWakeLock.release()
-                } catch (_: Exception) {
-                }
-            }
-        }.start()
+        } catch (e: Exception) {
+            runCatching { if (asrWakeLock.isHeld) asrWakeLock.release() }
+            asrRunning = false
+            asrLiveUri = null
+            asrStatusRowVisible(false)
+            toast(getString(R.string.asr_failed, e.message))
+        }
     }
 
     /**
@@ -8446,10 +8711,12 @@ class MainActivity : AppCompatActivity() {
         // 本地离线引擎逐行推理可能跑很久（真机每句 0.5~2 秒），没有进度反馈会被当成卡死。
         asrStatusRowVisible(true)
         txtAsrStatus.text = getString(R.string.asr_translating)
-        val cache = translationCache.getOrPut(uriKey) { HashMap() }
+        val sheet = TranslationVault.open(this, uriKey, lines.toSubtitleLines())
+        val cache = sheet.view()
         val toTranslate = lines.mapIndexed { i, l -> i to l.text }.filter { it.first !in cache }
         if (toTranslate.isEmpty()) {
             finishTranslationState()
+            if (!asrRunning) asrStatusRowVisible(false)
             toast(getString(R.string.trans_ok))
             return
         }
@@ -8477,11 +8744,9 @@ class MainActivity : AppCompatActivity() {
                 // 此前这条路径没有收起 —— 粉丝看到的就是「全部行翻完后一直停在『正在翻译… 451/451』，
                 // 点取消没反应、也点不了生成歌词」，退出重进才恢复。
                 if (!asrRunning) asrStatusRowVisible(false)
-                cache.putAll(result.translations)
-                saveTranslationCaches()
+                sheet.merge(result.translations)
                 if (lastSong?.uri?.toString() == uriKey) {
-                    applyTranslations(translationCache[uriKey] ?: emptyMap())
-                    playbackService?.reloadLyricTranslations()
+                    translationPage?.let { refreshTranslations(it) }
                 }
                 val failed = toTranslate.size - result.translations.size
                 PlaybackLog.log(
@@ -8524,6 +8789,15 @@ class MainActivity : AppCompatActivity() {
             scanLibrary(silent = true)
             return
         }
+        if (scanning || cacheLoading || showingPreview) {
+            scanLibrary(silent = true)
+            return
+        }
+        val id = scanSequence
+        val roots = savedTreeUris()
+        val generation = LibraryCache.generation
+        fun current() = id == scanSequence && generation == LibraryCache.generation &&
+            !isFinishing && !isDestroyed && roots == savedTreeUris()
         val treeDocId = DocumentsContract.getTreeDocumentId(tree)
         val parentDocId = if (docId.contains('/')) docId.substringBeforeLast('/') else treeDocId
         Thread {
@@ -8542,11 +8816,11 @@ class MainActivity : AppCompatActivity() {
                 val (newSongs, newLyrics) = LibraryScanner(this, contentResolver)
                     .scanFolder(tree, parentDocId, folderName)
                 runOnUiThread {
-                    mergeScannedFolder(parentDocId, folderName, newSongs, newLyrics)
+                    if (current()) mergeScannedFolder(parentDocId, folderName, newSongs, newLyrics)
                 }
             } catch (e: Exception) {
                 PlaybackLog.log("asr folder rescan THREW: ${e.message}")
-                runOnUiThread { scanLibrary(silent = true) }
+                runOnUiThread { if (current()) scanLibrary(silent = true) }
             }
         }.start()
     }
@@ -8562,7 +8836,7 @@ class MainActivity : AppCompatActivity() {
         // 否则「隐藏的歌」会被当成"这个文件夹里没有的歌"而从结果里消失，
         // 接着被写进缓存 → 用户点「恢复」也找不回来了（数据真丢）。
         val lib = fullLibrary ?: library
-        if (lib == null) {
+        if (lib == null || fullLibraryRoots != savedTreeUris()) {
             scanLibrary(silent = true)
             return
         }
@@ -8586,8 +8860,6 @@ class MainActivity : AppCompatActivity() {
         val newFull = MusicLibrary(playlists, all, lyrics, lib.folderCovers)
         // 缓存写完整库；显示用过滤后的库
         LibraryCache.save(applicationContext, newFull)
-        // 3.0.6：增量扫描同样补记收录时间（新加进来的歌才算「刚收录」）
-        AddedTimeStore.markSeen(applicationContext, newFull.allSongs.map { it.uri.toString() })
         fullLibrary = newFull
         val shown = applyHidden(newFull)
         library = shown
