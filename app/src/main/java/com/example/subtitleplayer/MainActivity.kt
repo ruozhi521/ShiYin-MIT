@@ -338,7 +338,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // 歌词校准立即在应用内生效，用户确认后才更新文件。
-    @Volatile private var lyricOffsetSaving = false
+    private var lyricSourceTicket = 0L
     private var lyricOffsetLabelView: TextView? = null
     private var lyricOffsetSong: Song? = null
     /** 对话框里跟踪的「文件自带 [offset:] 标签」（后台读出，通常为 0）。 */
@@ -414,6 +414,7 @@ class MainActivity : AppCompatActivity() {
     /** 随机顺序：会话级固定种子，保证列表不闪跳（2.13）。 */
     private var randomSeed = System.currentTimeMillis()
 
+    // 仅供浏览页使用，播放队列由 MediaPlaybackService 持有。
     private var currentSongs: List<Song> = emptyList()
 
     /**
@@ -432,7 +433,9 @@ class MainActivity : AppCompatActivity() {
     private var playbackService: MediaPlaybackService? = null
     private var bound = false
     private var serviceStarted = false
-    private var pendingStart: Triple<List<Song>, Int, Int>? = null
+    private var pendingStart: Pair<List<Song>, Int>? = null
+    private var pendingQueueMetadata = false
+    private var updateQueueDialog: ((MediaPlaybackService?) -> Unit)? = null
 
     private var page = Page.DISCOVER
 
@@ -445,24 +448,29 @@ class MainActivity : AppCompatActivity() {
             val pending = pendingStart
             if (pending != null) {
                 pendingStart = null
-                svc.startPlaylist(
-                    pending.first,
-                    pending.second,
-                    library?.lyrics ?: emptyMap(),
-                    pending.third
-                )
+                svc.startPlaylist(pending.first, pending.second, library?.lyrics ?: emptyMap())
             } else {
                 svc.pushState()
+                if (!showingPreview) maybeResumeLastSong()
+            }
+            if (pendingQueueMetadata) {
+                pendingQueueMetadata = false
+                if (!showingPreview) library?.let { svc.refreshQueueMetadata(it) }
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             bound = false
             playbackService = null
+            updateQueueDialog?.invoke(null)
         }
     }
 
     private val serviceListener = object : MediaPlaybackService.Listener {
+        override fun onQueueChanged() {
+            updateQueueDialog?.invoke(playbackService)
+        }
+
         override fun onSongChanged(song: Song?, lines: List<SubtitleLine>, lyricName: String?) {
             val changedSong = song?.uri != lastSong?.uri
             if (!changedSong && asrRunning && song != null &&
@@ -663,6 +671,29 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
+    }
+
+    // 混合扫描与“一键发现”使用同一项权限，但返回时只扫描已选的目录。
+    private val hybridPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) startLibraryScan(silent = false, hybrid = true)
+        else {
+            toast("未获得音频权限，改用 SAF 快速扫描")
+            scanLibrary()
+        }
+    }
+
+    private fun startHybridScan() {
+        val perm = scanAllAudioPermission()
+        if (checkSelfPermission(perm) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            startLibraryScan(silent = false, hybrid = true)
+        } else {
+            AccentDialogBuilder(this)
+                .setTitle("允许读取系统音频索引？")
+                .setMessage("只整理已授权的目录。首次建立索引，之后优先查有变化的目录。若改动未被发现，可用快速扫描核对全部目录。拒绝授权仍可用 SAF 扫描。")
+                .setPositiveButton("继续") { _, _ -> hybridPermission.launch(perm) }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        }
     }
 
     /** 入口：有权限就直接列文件夹，没有就先要权限。 */
@@ -1150,8 +1181,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         imgCd.setOnLongClickListener {
-            val idx = playbackService?.currentIndex() ?: -1
-            currentSongs.getOrNull(idx)?.let { showSongMenu(it) }
+            playbackService?.currentSongSafe()?.let { showSongMenu(it) }
             true
         }
         // 3.1.1：点封面看大图。粉丝：「还有封面能点击放大吗，太小了看不清」
@@ -1562,6 +1592,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        updateQueueDialog?.invoke(null)
         super.onDestroy()
         cancelImmersion()
         // 3.1：玻璃刷新循环持有 Handler，不放会一直重绘并泄漏 Activity
@@ -2645,11 +2676,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 新根授权可能在读缓存或扫描期间回来。只允许最新请求提交，与根列表一起校验。 */
-    private fun startLibraryScan(silent: Boolean, added: Uri? = null, force: Boolean = false) {
+    private fun startLibraryScan(silent: Boolean, added: Uri? = null, force: Boolean = false, hybrid: Boolean = false) {
         val roots = savedTreeUris()
         val generation = LibraryCache.generation
         if (added != null && roots.isNotEmpty() && added !in roots) return
+        if (hybrid && roots.any { !hasPersistRead(it) }) {
+            toast(getString(R.string.choose_folder_again))
+            return
+        }
         val sameTask = scanning && activeRoots == roots && activeCacheGeneration == generation
+        if (sameTask && hybrid) {
+            toast("正在扫描，请完成后再试混合扫描")
+            return
+        }
         if (sameTask && !silent && !force && added == null) {
             pendingManualRescan = true
             toast(getString(R.string.scan_wait_current))
@@ -2684,6 +2723,7 @@ class MainActivity : AppCompatActivity() {
         Thread {
             val scanner = LibraryScanner(applicationContext, contentResolver)
             scanner.forceRebuild = force
+            scanner.hybridRequested = hybrid
             scanner.isCurrent = { current() }
             var lastProgress = -200L
             fun report(message: () -> String) {
@@ -2705,7 +2745,7 @@ class MainActivity : AppCompatActivity() {
                 if (done == hits || done == total) lastProgress = -200L
                 report {
                     if (done == total) "正在整理曲库 · 共 $total 个文件"
-                    else "读取标签 $done/$total · 已复用 $hits · 失败 $errors"
+                    else "读取标签 $done/$total · 复用标签 $hits · 失败 $errors"
                 }
             }
             if (canPreview) scanner.onPreview = { provisional ->
@@ -2731,7 +2771,7 @@ class MainActivity : AppCompatActivity() {
                     val incoming = fresh.songs.map { it.folder }.toSet() +
                         fresh.lyrics.keys.map { it.substringBeforeLast('/') }
                     if (LibraryScanner.needsFullRescan(existing, incoming)) scanner.scanAll(roots)
-                    else LibraryScanner.rebuildFromExisting(old, fresh)
+                    else scanner.mergeIncremental(old, fresh)
                 } else scanner.scanAll(roots)
             } catch (e: Exception) {
                 incomplete = e is LibraryScanner.IncompleteDirectory
@@ -2740,6 +2780,7 @@ class MainActivity : AppCompatActivity() {
             }
             val finished = android.os.SystemClock.elapsedRealtime()
             runOnUiThread {
+                val dispatched = android.os.SystemClock.elapsedRealtime()
                 if (id != scanSequence || isFinishing || isDestroyed) return@runOnUiThread
                 dismissScanProgress()
                 if (!current() || roots != savedTreeUris()) {
@@ -2754,14 +2795,19 @@ class MainActivity : AppCompatActivity() {
                     updateLibrarySubtitle()
                     return@runOnUiThread
                 }
-                finishScan(lib, silent || incomplete)
+                val stages = finishScan(lib, silent || incomplete || (hybrid && lib != null))
+                if (hybrid && lib != null) toast(scanner.hybridResult)
+                val ready = android.os.SystemClock.elapsedRealtime()
                 if (incomplete && !silent) toast("文件夹仍在加载，曲库未更新，请稍后重新扫描")
                 if (lib != null && scanner.errors > 0 && !silent) {
                     toast("有 ${scanner.errors} 个文件无法读取标签，下次扫描会重试")
                 }
                 window.decorView.post {
                     val now = android.os.SystemClock.elapsedRealtime()
-                    PlaybackLog.log("scan UI: scan=${finished - started}ms ready=${now - finished}ms")
+                    PlaybackLog.log(
+                        "scan UI: scan=${finished - started}ms dispatch=${dispatched - finished}ms " +
+                            "ready=${ready - finished}ms total=${ready - started}ms post=${now - ready}ms $stages"
+                    )
                 }
             }
         }.apply { isDaemon = true }.start()
@@ -2847,11 +2893,14 @@ class MainActivity : AppCompatActivity() {
      * 扫描完成后的统一收尾（全量与增量共用，避免两份副本走样）。
      * 负责：写缓存、更新内存库、提示、刷新界面与服务。
      */
-    private fun finishScan(lib: MusicLibrary?, silent: Boolean) {
+    private fun finishScan(lib: MusicLibrary?, silent: Boolean): String {
+        val timer = ScanTiming()
         scanning = false
-        updateLibrarySubtitle()
         when {
-            lib == null -> if (!silent) toast(getString(R.string.choose_folder_again))
+            lib == null -> {
+                updateLibrarySubtitle()
+                if (!silent) toast(getString(R.string.choose_folder_again))
+            }
             else -> {
                 // 已成功枚举的空目录也要替换旧快照。读取失败时则保留旧库。
                 LibraryCache.save(applicationContext, lib)
@@ -2873,8 +2922,11 @@ class MainActivity : AppCompatActivity() {
                         )
                     )
                 }
+                timer.mark("publish")
                 onLibraryReady()
+                timer.mark("libraryReady")
                 refreshOpenViews()
+                timer.mark("views")
                 // 刚拿到音乐文件夹写权限（重选了文件夹）：把应用内兜底的识别歌词补写回音频同目录
                 if (pendingLrcFlush && lib.allSongs.isNotEmpty()) {
                     pendingLrcFlush = false
@@ -2882,8 +2934,11 @@ class MainActivity : AppCompatActivity() {
                 }
                 // 歌词映射同步到服务：ASR 新生成的 lrc 无需切歌立即可用（1.33.1）。
                 // refreshLyricMap 走 onSongChanged 会把倍速按钮重置为 1x，需回写真实速度
+                pendingQueueMetadata = playbackService == null
                 playbackService?.refreshQueueMetadata(shown)
+                timer.mark("queue")
                 playbackService?.refreshLyricMap(shown.lyrics)
+                timer.mark("lyrics")
                 val spd = playbackService?.currentSpeed() ?: 1f
                 btnSpeed.text = if (spd == 1f) "1x" else "${spd}x"
             }
@@ -2897,6 +2952,8 @@ class MainActivity : AppCompatActivity() {
                 if (id == scanSequence && !isFinishing && !isDestroyed) scanLibrary()
             }
         }
+        timer.mark("finish")
+        return timer.summary()
     }
 
     /** 隐藏曲目也要参与同名判定。补写成功后原文件转为备份。 */
@@ -3768,9 +3825,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun maybeResumeLastSong() {
         // 每次会话只恢复一次：后台静默重扫替换 library 时不能再拉起播放（1.31）
-        if (resumedLastSong || pendingStart != null || playbackService?.currentSongSafe() != null) return
-        resumedLastSong = true
+        // 缓存可能先于服务绑定完成。等重绑确认没有在播队列后才能恢复历史记录。
+        val svc = playbackService ?: return
+        if (resumedLastSong || pendingStart != null || svc.currentSongSafe() != null) return
         val lib = library ?: return
+        resumedLastSong = true
         val sp = getSharedPreferences("play_state", Context.MODE_PRIVATE)
         val uriStr = sp.getString(MediaPlaybackService.KEY_LAST_URI, null) ?: return
         val pos = sp.getInt(MediaPlaybackService.KEY_LAST_POS, 0)
@@ -3790,12 +3849,7 @@ class MainActivity : AppCompatActivity() {
             queueSourcePage = null
         }
         ensureService()
-        val svc = playbackService
-        if (svc != null) {
-            svc.startPlaylist(resumeSongs, idx, lib.lyrics, pos)
-        } else {
-            pendingStart = Triple(resumeSongs, idx, pos)
-        }
+        svc.startPlaylist(resumeSongs, idx, lib.lyrics, pos)
         toast(getString(R.string.resumed_playback))
     }
 
@@ -3808,9 +3862,9 @@ class MainActivity : AppCompatActivity() {
         if (svc != null) {
             svc.startPlaylist(songs, index, library?.lyrics ?: emptyMap())
         } else {
-            pendingStart = Triple(songs, index, 0)
+            pendingStart = songs.toList() to index
         }
-        // 记录队列来源页：只有「列表页发起」才记（队列对话框里切歌时 page 是播放页，不能覆盖）
+        // 记录队列来源页：只有「列表页发起」才记
         if (page in queueSourcePages) queueSourcePage = page
         // 记录该歌单的最近播放时刻（2.13，「按最近播放排序」用）。
         // 用当前歌曲所属歌单名反查，而不是调用方的列表——同一个歌单可能从搜索/收藏进入。
@@ -4107,6 +4161,7 @@ class MainActivity : AppCompatActivity() {
             toast("识别预览期间请先等待完成或取消识别")
             return
         }
+        val ticket = ++lyricSourceTicket
         val label = lastLyricName
         val lines = lyricLines
         val lib = library
@@ -4122,7 +4177,8 @@ class MainActivity : AppCompatActivity() {
             }
             source
         }) { source ->
-            if (!asrRunning && lastSong?.uri == song.uri && lastLyricName == label && lyricLines == lines) {
+            if (ticket == lyricSourceTicket && !LyricOffset.saving && !asrRunning &&
+                lastSong?.uri == song.uri && lastLyricName == label && lyricLines === lines) {
                 ready(store, source)
             }
         }
@@ -4136,6 +4192,11 @@ class MainActivity : AppCompatActivity() {
             toast(getString(R.string.lyric_edit_empty))
             return
         }
+        if (asrRunning || lastSong?.uri != song.uri || lastLyricName != source.name ||
+            lyricLines.getOrNull(pos) != line) {
+            toast("歌曲或歌词已更新，请重新选择")
+            return
+        }
         lyricTask({
             val src = source.text
             val entries = SubtitleParser.lrcEntries(SubtitleParser.normalizeBrackets(src))
@@ -4144,9 +4205,7 @@ class MainActivity : AppCompatActivity() {
             check(entry != null && entry.startMs + extra == line.startMs && entry.text == line.text) {
                 "歌词位置已变化，请重新选择这一行"
             }
-            val edited = LyricEditRules.replaceLineAt(src, entry.lineIndex, text)
-            check(edited is LyricEditRules.Result.Ok) { "无法定位原文，已保留原稿" }
-            val bytes = edited.text.toByteArray()
+            val bytes = source.document.editLine(entry.lineIndex, text)
             if (source.writable) {
                 store.replace(source, bytes)
                 getString(R.string.lyric_edit_saved)
@@ -5484,10 +5543,15 @@ class MainActivity : AppCompatActivity() {
                 AccentDialogBuilder(this)
                     .setTitle("重新扫描音乐库")
                     .setItems(arrayOf(
-                        "快速扫描 · 复用未变化文件的标签",
-                        "强制重建 · 重新读取所有歌名和歌手（较慢）"
+                        "混合扫描（实验） · 优先查变动目录",
+                        "快速扫描 · 查全部目录和歌词",
+                        "强制重建 · 重读全部标签"
                     )) { _, which ->
-                        if (which == 0) scanLibrary() else startLibraryScan(silent = false, force = true)
+                        when (which) {
+                            0 -> startHybridScan()
+                            1 -> scanLibrary()
+                            else -> startLibraryScan(silent = false, force = true)
+                        }
                     }
                     .setNegativeButton("取消", null)
                     .show()
@@ -5978,31 +6042,51 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- 播放列表 ----------
 
+    private fun queueAdapterFor(songs: List<Song>, dialog: AlertDialog) = SongAdapter(
+        hasLyric = { song ->
+            library?.let { LibraryScanner.findLyric(song, it.lyrics) != null } ?: false
+        },
+        onClick = { pos ->
+            val song = songs.getOrNull(pos)
+            if (song != null && dialog.isShowing) {
+                playbackService?.playQueueItem(pos, song.uri)?.let(::recordPlaylistPlayed)
+            }
+        }
+    ).apply { submit(songs) }
+
     private fun showQueueDialog() {
-        if (currentSongs.isEmpty()) {
+        val service = playbackService
+        if (service == null || service.queueSnapshot().isEmpty()) {
             toast(getString(R.string.queue_empty))
             return
         }
-        val rv = layoutInflater.inflate(R.layout.dialog_queue, null) as androidx.recyclerview.widget.RecyclerView
-        var queueAdapter: SongAdapter? = null
-        queueAdapter = SongAdapter(
-            hasLyric = { s ->
-                library?.let { LibraryScanner.findLyric(s, it.lyrics) != null } ?: false
-            },
-            onClick = { pos ->
-                playSong(currentSongs, pos)
-                queueAdapter?.setCurrentIndex(pos)
-            }
-        )
-        queueAdapter!!.submit(currentSongs)
-        queueAdapter!!.setCurrentIndex(playbackService?.currentIndex() ?: -1)
+        val rv = layoutInflater.inflate(R.layout.dialog_queue, null) as RecyclerView
         rv.layoutManager = LinearLayoutManager(this)
-        rv.adapter = queueAdapter
-        AccentDialogBuilder(this)
+        val dialog = AccentDialogBuilder(this)
             .setTitle(R.string.queue)
             .setView(rv)
             .setPositiveButton(R.string.close, null)
             .show()
+        var displayed = service.queueSnapshot()
+        var adapter = queueAdapterFor(displayed, dialog)
+        rv.adapter = adapter
+        val update: (MediaPlaybackService?) -> Unit = { svc ->
+            val songs = svc?.queueSnapshot().orEmpty()
+            if (svc == null || songs.isEmpty()) {
+                dialog.dismiss()
+            } else {
+                // 同一队列切歌只更新高亮。新快照的点击回调必须对应它自己的行。
+                if (displayed !== songs) {
+                    displayed = songs
+                    adapter = queueAdapterFor(songs, dialog)
+                    rv.adapter = adapter
+                }
+                adapter.setCurrentIndex(svc.currentIndex())
+            }
+        }
+        updateQueueDialog = update
+        dialog.setOnDismissListener { if (updateQueueDialog === update) updateQueueDialog = null }
+        update(service)
     }
 
     // ---------- 定时开始播放 ----------
@@ -7787,11 +7871,13 @@ class MainActivity : AppCompatActivity() {
             toast(getString(R.string.offset_busy_asr))
             return
         }
-        if (lyricOffsetSaving) {
+        if (LyricOffset.saving) {
             toast("正在保存上次校准，请稍候")
             return
         }
-        withLyricSource(song) { store, source -> showOffsetControls(song, store, source) }
+        withLyricSource(song) { store, source ->
+            if (playbackService?.currentSongSafe()?.uri == song.uri) showOffsetControls(song, store, source)
+        }
     }
 
     private fun showOffsetControls(song: Song, store: LyricStore, source: LyricStore.Source?) {
@@ -7888,7 +7974,7 @@ class MainActivity : AppCompatActivity() {
     private fun applyLyricOffsetNow() {
         val song = lyricOffsetSong ?: return
         // 发起校准时的歌已经切走：不再把偏移写进别的歌（1.30 串歌教训）
-        if (playbackService?.currentSongSafe()?.uri?.toString() != song.uri.toString()) return
+        if (LyricOffset.saving || asrRunning || playbackService?.currentSongSafe()?.uri != song.uri) return
         playbackService?.applyLyricOffset(lyricOffsetExtra)
         // onSongChanged 会把倍速按钮重置为 1x，需回写真实倍速（1.33 的坑）
         val spd = playbackService?.currentSpeed() ?: 1f
@@ -7899,22 +7985,15 @@ class MainActivity : AppCompatActivity() {
     private fun writeLyricOffsetToFile(
         song: Song, store: LyricStore, source: LyricStore.Source, extra: Int
     ) {
-        if (extra == 0 || lyricOffsetSaving) return
-        val key = song.uri.toString()
-        lyricOffsetSaving = true
+        if (extra == 0 || LyricOffset.saving || asrRunning ||
+            playbackService?.currentSongSafe()?.uri != song.uri || lastLyricName != source.name) return
+        ++lyricSourceTicket
+        LyricOffset.saving = true
         lyricTask({
             try {
-                check(LyricOffset.load(this, key) == extra) { "偏移已变化，请重新校准" }
-                val tag = SubtitleParser.detectOffset(source.text) + extra
-                val next = LyricOffset.buildLrcWithOffset(source.text, tag)
-                check(SubtitleParser.parse(next) ==
-                    LyricOffset.applyToLines(SubtitleParser.parse(source.text), extra)) {
-                    "文件时间标签格式特殊，已保留本机校准"
-                }
-                store.replace(source, next.toByteArray())
-                LyricOffset.save(this, key, 0)
+                store.writeOffset(source, extra)
             } finally {
-                lyricOffsetSaving = false
+                LyricOffset.saving = false
             }
         }) {
             if (playbackService?.currentSongSafe()?.uri == song.uri) playbackService?.reloadCurrentLyric()
@@ -8045,6 +8124,24 @@ class MainActivity : AppCompatActivity() {
                 showAsrDialog()
             }
         }
+        if (cur.id == "ja") {
+            val short = prefs.getBoolean(SpeechRecManager.KEY_JA_SHORT_WINDOWS, true)
+            labels.add("日语分段 · " + if (short) "短窗（默认）" else "长窗")
+            actions.add {
+                AccentDialogBuilder(this)
+                    .setTitle("日语识别分段")
+                    .setSingleChoiceItems(arrayOf(
+                        "短窗 · 每 3 秒处理一段，适合轻声和短句",
+                        "长窗 · 每 18 秒处理一段，适合对照或节省算力"
+                    ), if (short) 0 else 1) { dialog, index ->
+                        prefs.edit().putBoolean(SpeechRecManager.KEY_JA_SHORT_WINDOWS, index == 0).apply()
+                        dialog.dismiss()
+                        toast("下次生成歌词时生效")
+                    }
+                    .setNegativeButton(R.string.cancel, null)
+                    .show()
+            }
+        }
         labels.add(getString(R.string.asr_import_model))
         actions.add { asrModelPicker.launch(arrayOf("*/*")) }
         // 3.1：音频增强（VAD / 降噪）。放这里而不是弹窗按钮上 —— AlertDialog 只有
@@ -8065,6 +8162,32 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private val sileroVadPicker =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri == null || enhanceBusy()) return@registerForActivityResult
+            val dialog = AccentDialogBuilder(this)
+                .setTitle("导入 Silero VAD")
+                .setMessage("正在验证模型并试运行…")
+                .setCancelable(false)
+                .show()
+            AsrEnhance.importVad(this, uri) { error ->
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    dialog.dismiss()
+                    if (error == null) {
+                        toast("导入成功，已选中导入版，VAD 开关不变")
+                        showEnhanceMenu()
+                    } else {
+                        AccentDialogBuilder(this)
+                            .setTitle("导入失败")
+                            .setMessage("$error\n原有模型和选择未更改。")
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show()
+                    }
+                }
+            }
+        }
+
     /**
      * 音频增强菜单（3.1）：VAD 与降噪。
      *
@@ -8072,23 +8195,24 @@ class MainActivity : AppCompatActivity() {
      * 上更爱幻听），而**输入端污染**才是主因：以前纯伴奏段也被硬塞给模型。
      *
      * 两项默认都**关**，理由不同：
-     * - VAD：误判的代价是整窗内容全丢（一窗 18 秒），而阈值没针对歌声调过。
+     * - VAD：误判的代价是整窗内容全丢，而阈值没针对歌声调过。
      *   关掉最多多出几行无意义的词，用户看得见、能重识别；丢词则悄无声息。
      *   风险不对称，所以在真机验证前不该默认生效。
      * - 降噪：对已混好的音乐可能连带削掉人声细节，交给用户试。
      */
     private fun showEnhanceMenu() {
-        val hasModel = AsrEnhance.hasVad(this)
+        if (enhanceBusy()) return
+        val models = AsrEnhance.vadModels(this)
+        val hasDenoise = AsrEnhance.hasDenoise(this)
         val vadOn = prefs.getBoolean(SpeechRecManager.KEY_ASR_VAD, false)
         val denoiseOn = prefs.getBoolean(SpeechRecManager.KEY_ASR_DENOISE, false)
 
         val labels = mutableListOf<String>()
         val actions = mutableListOf<() -> Unit>()
 
-        if (!hasModel) {
-            // 没模型时开开关是空转（增强会静默跳过），所以先把下载放第一位
+        if (models.current == null) {
             labels.add(getString(R.string.asr_enhance_download))
-            actions.add { downloadEnhanceModels() }
+            actions.add { downloadEnhanceModels(wantVad = true, wantDenoise = true) }
         } else {
             labels.add(
                 (if (vadOn) "✓  " else "     ") + getString(R.string.asr_vad_title)
@@ -8126,43 +8250,94 @@ class MainActivity : AppCompatActivity() {
                 )
                 showEnhanceMenu()
             }
-            labels.add(getString(R.string.asr_enhance_delete))
-            actions.add { deleteEnhanceModels() }
+        }
+
+        for (source in models.available) {
+            val current = source == models.current
+            val title = "Silero VAD · ${source.label}"
+            labels.add(if (current) "✓  $title（当前）" else "切换到 $title")
+            actions.add {
+                if (!current) {
+                    if (AsrEnhance.chooseVad(this, source)) {
+                        toast("已选中${source.label}，VAD 开关不变")
+                    } else {
+                        toast("该模型已不可用，请重新下载或导入")
+                    }
+                }
+                showEnhanceMenu()
+            }
+        }
+        if (models.current != null && AsrEnhance.VadSource.DOWNLOADED !in models.available) {
+            labels.add("下载默认版 Silero VAD")
+            actions.add { downloadEnhanceModels(wantVad = true, wantDenoise = false) }
+        }
+        val imported = AsrEnhance.VadSource.IMPORTED in models.available
+        labels.add(if (imported) "重新导入 Silero VAD" else "导入 Silero VAD")
+        actions.add {
+            try {
+                // 文件提供方通常没有为 .onnx 注册专用 MIME 类型。
+                sileroVadPicker.launch(arrayOf("*/*"))
+            } catch (_: android.content.ActivityNotFoundException) {
+                toast("无法打开系统文件选择器")
+            }
+        }
+        if (models.current != null && !hasDenoise) {
+            labels.add("下载降噪模型")
+            actions.add { downloadEnhanceModels(wantVad = false, wantDenoise = true) }
+        }
+        if (models.current != null || hasDenoise) {
+            labels.add("删除全部增强模型")
+            actions.add { confirmDeleteEnhanceModels() }
         }
 
         AccentDialogBuilder(this)
             .setTitle(R.string.asr_enhance_title)
             .setItems(labels.toTypedArray()) { _, which ->
-                actions.getOrNull(which)?.invoke()
+                if (!enhanceBusy()) actions.getOrNull(which)?.invoke()
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
     }
 
-    /** 下载增强模型（VAD 必下；降噪一并下，反正才几百 KB）。 */
-    private fun downloadEnhanceModels() {
+    private fun enhanceBusy(): Boolean {
+        if (!asrRunning) return false
+        toast(getString(R.string.asr_busy_running))
+        return true
+    }
+
+    private fun downloadEnhanceModels(wantVad: Boolean, wantDenoise: Boolean) {
         val dlg = AccentDialogBuilder(this)
             .setTitle(R.string.asr_enhance_title)
             .setMessage(R.string.asr_enhance_downloading)
-            .setNegativeButton(R.string.cancel, null)
+            .setNegativeButton("后台下载", null)
             .show()
         AsrEnhance.download(
             this,
-            wantVad = true,
-            wantDenoise = true,
+            wantVad = wantVad,
+            wantDenoise = wantDenoise,
             onProgress = { },
             onDone = { ok, err ->
                 runOnUiThread {
-                    if (dlg.isShowing) dlg.dismiss()
-                    if (ok) {
-                        toast(getString(R.string.asr_enhance_ready))
-                        showEnhanceMenu()
-                    } else {
-                        toast(getString(R.string.asr_enhance_failed, err ?: ""))
-                    }
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    val visible = dlg.isShowing
+                    if (visible) dlg.dismiss()
+                    toast(if (ok) getString(R.string.asr_enhance_ready)
+                        else getString(R.string.asr_enhance_failed, err ?: ""))
+                    if (visible && !asrRunning) showEnhanceMenu()
                 }
             }
         )
+    }
+
+    private fun confirmDeleteEnhanceModels() {
+        AccentDialogBuilder(this)
+            .setTitle("删除全部增强模型？")
+            .setMessage("将删除 Silero VAD 下载版、导入版和降噪模型。删除后需重新下载或导入。")
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton("全部删除") { _, _ ->
+                if (!enhanceBusy()) deleteEnhanceModels()
+            }
+            .show()
     }
 
     private fun deleteEnhanceModels() {
@@ -8176,6 +8351,7 @@ class MainActivity : AppCompatActivity() {
                 if (ok) R.string.asr_enhance_deleted else R.string.asr_delete_failed
             )
         )
+        showEnhanceMenu()
     }
 
     /** 模型下载（后台线程 + 进度弹窗）。 */
@@ -8564,7 +8740,7 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
                 },
-                onWindowDone = { linesSoFar ->
+                onWindowDone = { linesSoFar, stableCount, final ->
                     // 识别线程：逐窗实时翻译（已配置 API 时），更新预览。
                     // 2.13 关键改造（成本止损）：
                     // 旧实现用 `linesSoFar.filter { 行号 !in cache }` 求待翻译行——linesSoFar 是
@@ -8590,13 +8766,14 @@ class MainActivity : AppCompatActivity() {
                             val livePage = TranslationVault.open(applicationContext, uriKey, linesSoFar.toSubtitleLines())
                             val cache = livePage.view()
                             // 增量：只取「行号 ≥ 上次已提交游标」的新增行
-                            val newCount = linesSoFar.size - asrTranslatedLineCount
-                            if (newCount > 0) {
-                                val todo = (asrTranslatedLineCount until linesSoFar.size)
+                            val newCount = stableCount - asrTranslatedLineCount
+                            // 短窗下不要每几个字就请求一次。只发送已稳定的句子，收尾时补齐余下行。
+                            if (newCount > 0 && (final || newCount >= 3)) {
+                                val todo = (asrTranslatedLineCount until stableCount)
                                     .map { i -> i to linesSoFar[i].text }
                                     .filter { it.first !in cache && !shouldSkipLine(uriKey, it.first) }
                                 // 游标无论如何都推进：已处理过的行不再进入下一窗的「新增」
-                                asrTranslatedLineCount = linesSoFar.size
+                                asrTranslatedLineCount = stableCount
                                 if (todo.isNotEmpty()) {
                                     val result = try {
                                         engine.translate(todo, cfg)

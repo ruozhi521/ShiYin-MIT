@@ -54,7 +54,7 @@ object SpeechRecManager {
      *
      * ⚠️ 3.1 定稿时把默认值从「开」改成「关」，原因是风险不对称：
      * VAD 一旦误判（把有人声的窗判成纯音乐），损失是**整窗内容全丢** ——
-     * 现在一窗 18 秒，丢起来非常刺眼，正好对应粉丝说的「甚至漏个小 30 秒去」。
+     * 现在整个窗口，丢起来非常刺眼，正好对应粉丝说的「甚至漏个小 30 秒去」。
      * 反过来，关掉 VAD 的代价只是「纯音乐段会被送进去识别」，最多多出几行无意义的词，
      * 用户看得见、也能重识别一次。
      *
@@ -63,6 +63,7 @@ object SpeechRecManager {
      * 验证之前，不该让它默认生效。
      */
     const val KEY_ASR_VAD = "asr_vad"
+    const val KEY_JA_SHORT_WINDOWS = "asr_ja_short_windows"
 
     /** 识别前降噪（3.1，默认关 —— 对已混好的音乐可能削掉人声细节）。 */
     const val KEY_ASR_DENOISE = "asr_denoise"
@@ -436,7 +437,7 @@ object SpeechRecManager {
     }
 
     /**
-     * 台本文本 → sherpa hotwords 文件（每行「词组 1.5」，去重、限长限量）。
+     * 台本文本 → sherpa hotwords 文件（每行「词组 :1.5」，去重、限长限量）。
      * modified_beam_search 下热词显著提升专有名词识别率。
      *
      * **必须按模型符号表逐字过滤**：日语模型 tokens.txt 只有 ASCII + 假名 + 日文汉字，
@@ -470,7 +471,7 @@ object SpeechRecManager {
                 return null
             }
             val f = File(modelDir(context), HOTWORDS_FILE)
-            f.writeText(phrases.joinToString("\n") { "$it 1.5" })
+            f.writeText(phrases.joinToString("\n") { "$it :1.5" })
             PlaybackLog.log("asr hotwords: ${phrases.size} phrases (symbol-filtered)")
             f
         } catch (e: Exception) {
@@ -494,7 +495,7 @@ object SpeechRecManager {
         treeUris: List<Uri>,
         scriptText: String?,
         onProgress: (doneSec: Int, totalSec: Int) -> Unit,
-        onWindowDone: (linesSoFar: List<LrcLine>) -> Unit,
+        onWindowDone: (linesSoFar: List<LrcLine>, stableCount: Int, final: Boolean) -> Unit,
         isCancelled: () -> Boolean,
         onDone: (ok: Boolean, errMsg: String?, savedWhere: String?, lines: List<LrcLine>?) -> Unit
     ) {
@@ -505,7 +506,11 @@ object SpeechRecManager {
                 onDone(false, "已取消", null, null)
                 return@Thread
             }
-            if (!runCatching { isModelReady(context) }.getOrDefault(false)) {
+            val spec = currentSpec(context)
+            val resolved = spec.files.mapNotNull { part ->
+                resolvedFile(context, spec, part.role)?.let { part.role to it }
+            }.toMap()
+            if (resolved.size != spec.files.size) {
                 onDone(false, "识别模型未就绪", null, null)
                 return@Thread
             }
@@ -564,10 +569,11 @@ object SpeechRecManager {
                     // 3.1.5：构造 recognizer 是 native 崩溃最高发的一步（模型半截 / 机型不兼容）
                     AsrStage.mark(context, AsrStage.Steps.RECOGNIZER, audioUri.lastPathSegment)
                     recognizeStreaming(
-                        queue, currentSpec(context), modelDir(context),
+                        queue, spec, resolved,
+                        spec.id == "ja" && prefs(context).getBoolean(KEY_JA_SHORT_WINDOWS, true),
                         scriptText?.let { writeHotwords(context, it) },
                         enhance,
-                        { linesSoFar ->
+                        { linesSoFar, stableCount, final ->
                             windowCount++
                             if (windowCount % 5 == 0) {
                                 PlaybackLog.log(
@@ -576,7 +582,7 @@ object SpeechRecManager {
                                 )
                             }
                             checkpoint(linesSoFar)
-                            if (!isCancelled()) onWindowDone(linesSoFar)
+                            if (!isCancelled()) onWindowDone(linesSoFar, stableCount, final)
                         },
                         isCancelled
                     ) { failure = it }
@@ -591,7 +597,6 @@ object SpeechRecManager {
                     return@Thread
                 }
                 AsrStage.mark(context, AsrStage.Steps.WRITING, audioUri.lastPathSegment)
-                checkpoint(lines)
                 val where = target.name
                 val ms = System.currentTimeMillis() - t0
                 val audioSec = lines.lastOrNull()?.endSec ?: 0.0
@@ -703,10 +708,10 @@ object SpeechRecManager {
                 fmt.getLong(MediaFormat.KEY_DURATION)
             } else 0L
             val totalSec = durationUs / 1_000_000.0
-            val resampler = LinearResampler(srcRate, 16000)
+            var outputRate = srcRate
+            var resampler = LinearResampler(srcRate, 16000)
             val mono = ShortArray(65536)
             val info = MediaCodec.BufferInfo()
-            var eos = false
             var lastReport = -1
 
             fun report(us: Long) {
@@ -721,12 +726,15 @@ object SpeechRecManager {
 
             if (mime == "audio/raw") {
                 val bb = ByteBuffer.allocateDirect(128 * 1024)
-                while (!eos) {
-                    if (isCancelled()) return
+                while (!isCancelled()) {
                     bb.clear()
                     val sz = extractor.readSampleData(bb, 0)
                     if (sz < 0) break
-                    val frames = downmix(bb, sz, channels, mono)
+                    bb.position(0)
+                    bb.limit(sz)
+                    val encoding = if (fmt.containsKey(MediaFormat.KEY_PCM_ENCODING))
+                        fmt.getInteger(MediaFormat.KEY_PCM_ENCODING) else android.media.AudioFormat.ENCODING_PCM_16BIT
+                    val frames = downmix(bb, channels, mono, encoding)
                     resampler.feed(mono, frames) { s -> chunker.push(s) }
                     report(extractor.sampleTime)
                     extractor.advance()
@@ -735,39 +743,64 @@ object SpeechRecManager {
                 val c = MediaCodec.createDecoderByType(mime).also { codec = it }
                 c.configure(fmt, null, null, 0)
                 c.start()
-                while (!eos) {
+                // 输入结束只标记已喂完压缩包，仍需取出解码器排队的 PCM（包括输出 EOS 本身）。
+                var inputEnded = false
+                var idleSince = 0L
+                var outputChannels = channels
+                var pcmEncoding = android.media.AudioFormat.ENCODING_PCM_16BIT
+                while (true) {
                     if (isCancelled()) return
-                    val inIdx = c.dequeueInputBuffer(10_000)
-                    if (inIdx >= 0) {
-                        val ib = c.getInputBuffer(inIdx)!!
-                        val sz = extractor.readSampleData(ib, 0)
-                        if (sz < 0) {
-                            c.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            eos = true
-                        } else {
-                            c.queueInputBuffer(inIdx, 0, sz, extractor.sampleTime, 0)
-                            extractor.advance()
+                    if (!inputEnded) {
+                        val inIdx = c.dequeueInputBuffer(10_000)
+                        if (inIdx >= 0) {
+                            val ib = checkNotNull(c.getInputBuffer(inIdx))
+                            ib.clear()
+                            val size = extractor.readSampleData(ib, 0)
+                            if (size < 0) {
+                                c.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputEnded = true
+                            } else {
+                                c.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
+                                extractor.advance()
+                            }
                         }
                     }
-                    var outIdx = c.dequeueOutputBuffer(info, 10_000)
-                    while (outIdx >= 0 && !eos) {
-                        val ob = c.getOutputBuffer(outIdx)!!
-                        if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
-                            ob.position(info.offset)
-                            ob.limit(info.offset + info.size)
-                            val frames = downmix(ob, channels, mono)
-                            resampler.feed(mono, frames) { s -> chunker.push(s) }
+                    val outIdx = c.dequeueOutputBuffer(info, 10_000)
+                    when {
+                        outIdx >= 0 -> {
+                            idleSince = 0L
+                            try {
+                                if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                                    val ob = checkNotNull(c.getOutputBuffer(outIdx))
+                                    ob.limit(info.offset + info.size)
+                                    ob.position(info.offset)
+                                    val frames = downmix(ob, outputChannels, mono, pcmEncoding)
+                                    resampler.feed(mono, frames) { s -> chunker.push(s) }
+                                    report(info.presentationTimeUs)
+                                }
+                            } finally {
+                                c.releaseOutputBuffer(outIdx, false)
+                            }
+                            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
                         }
-                        val eosFlag = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-                        c.releaseOutputBuffer(outIdx, false)
-                        report(info.presentationTimeUs)
-                        if (eosFlag) {
-                            // EOS 缓冲已释放：立即退出内层循环，否则旧索引会被再次
-                            // 处理（"index 0 is not owned by client"，2.0 实测必崩）
-                            eos = true
-                            break
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            val format = c.outputFormat
+                            outputChannels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                            val rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                            if (rate != outputRate) {
+                                resampler.flush { chunker.push(it) }
+                                resampler = LinearResampler(rate, 16000)
+                                outputRate = rate
+                            }
+                            if (format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                                pcmEncoding = format.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                            }
                         }
-                        outIdx = c.dequeueOutputBuffer(info, 0)
+                        inputEnded -> {
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (idleSince == 0L) idleSince = now
+                            check(now - idleSince < 10_000) { "等待音频尾帧超时" }
+                        }
                     }
                 }
             }
@@ -796,30 +829,40 @@ object SpeechRecManager {
         queue.put(asrEofMarker)
     }
 
-    /** 16bit PCM（ByteBuffer 已定位）→ 单声道 shorts（多声道取平均）。 */
-    private fun downmix(bb: ByteBuffer, channels: Int, mono: ShortArray): Int {
-        val sb = bb.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-        val total = sb.remaining()
-        val frames = total / channels
-        for (f in 0 until frames) {
-            var acc = 0
-            for (c in 0 until channels) acc += sb.get(f * channels + c).toInt()
-            mono[f] = (acc / channels).toShort()
+    internal fun downmix(bb: ByteBuffer, channels: Int, mono: ShortArray, encoding: Int): Int {
+        bb.order(ByteOrder.LITTLE_ENDIAN)
+        val width = when (encoding) {
+            android.media.AudioFormat.ENCODING_PCM_FLOAT, 22 -> 4
+            android.media.AudioFormat.ENCODING_PCM_16BIT -> 2
+            android.media.AudioFormat.ENCODING_PCM_8BIT -> 1
+            21 -> 3 // ENCODING_PCM_24BIT_PACKED
+            else -> error("不支持的 PCM 编码：$encoding")
+        }
+        require(channels > 0 && bb.remaining() % (width * channels) == 0)
+        val frames = bb.remaining() / (width * channels)
+        require(frames <= mono.size)
+        for (i in 0 until frames) {
+            var sum = 0
+            repeat(channels) {
+                sum += when (encoding) {
+                    android.media.AudioFormat.ENCODING_PCM_FLOAT ->
+                        (bb.float.coerceIn(-1f, 1f) * 32767f).toInt()
+                    android.media.AudioFormat.ENCODING_PCM_8BIT -> ((bb.get().toInt() and 255) - 128) shl 8
+                    21 -> { bb.get(); bb.short.toInt() }
+                    22 -> bb.int shr 16
+                    else -> bb.short.toInt()
+                }
+            }
+            mono[i] = (sum / channels).toShort()
         }
         return frames
-    }
-
-    private fun downmix(bb: ByteBuffer, size: Int, channels: Int, mono: ShortArray): Int {
-        bb.position(0)
-        bb.limit(size)
-        return downmix(bb, channels, mono)
     }
 
     /** 线性插值重采样：流式、恒定内存。 */
     private class LinearResampler(private val srcRate: Int, private val outRate: Int) {
         private val step = srcRate.toDouble() / outRate
         private var nextPos = 0.0
-        private var base = 0
+        private var base = 0L
         private var buf = ShortArray(1 shl 15)
         private var len = 0
 
@@ -831,7 +874,7 @@ object SpeechRecManager {
             System.arraycopy(input, 0, buf, len, n)
             len += n
             while (true) {
-                val i0 = floor(nextPos).toInt() - base
+                val i0 = (floor(nextPos).toLong() - base).toInt()
                 if (i0 + 1 >= len) break
                 val frac = nextPos - floor(nextPos)
                 val s0 = buf[i0].toInt()
@@ -839,7 +882,7 @@ object SpeechRecManager {
                 emit((s0 + ((s1 - s0) * frac).toInt()).toShort())
                 nextPos += step
             }
-            val keep = (floor(nextPos).toInt() - base).coerceIn(0, len)
+            val keep = ((floor(nextPos).toLong() - base).toInt()).coerceIn(0, len)
             if (keep > 0) {
                 System.arraycopy(buf, keep, buf, 0, len - keep)
                 len -= keep
@@ -849,7 +892,7 @@ object SpeechRecManager {
 
         fun flush(emit: (Short) -> Unit) {
             while (true) {
-                val i0 = floor(nextPos).toInt() - base
+                val i0 = (floor(nextPos).toLong() - base).toInt()
                 if (i0 !in 0 until len) break
                 emit(buf[i0])
                 nextPos += step
@@ -862,14 +905,21 @@ object SpeechRecManager {
     private fun recognizeStreaming(
         queue: java.util.concurrent.ArrayBlockingQueue<Any>,
         spec: AsrModelSpecs.Spec,
-        modelDir: File,
+        resolved: Map<String, File>,
+        shortWindows: Boolean,
         hotwordsFile: File?,
         enhance: AsrEnhance.Session?,
-        onWindowDone: (linesSoFar: List<LrcLine>) -> Unit,
+        onWindowDone: (linesSoFar: List<LrcLine>, stableCount: Int, final: Boolean) -> Unit,
         isCancelled: () -> Boolean,
         err: (String) -> Unit
     ): List<LrcLine>? {
-        val tokens = mutableListOf<Pair<Double, String>>()
+        val hop = if (shortWindows) 3 else 18
+        val overlap = if (shortWindows) 1.5 else 3.0
+        val stitch = AsrStitcher(overlap)
+        val tokens = stitch.tokens
+        var decodedWindows = 0
+        var emptyWindows = 0
+        var samples = 0L
         // 3.1：被 VAD 判定为「没人声」而跳过的窗口数。声明在 try 之外，
         // 因为收尾日志（try 之后）要读它 —— 放进去会作用域不足、编译失败。
         var skippedWindows = 0
@@ -878,17 +928,14 @@ object SpeechRecManager {
             // 韩语模型的主文件名与日语**完全相同**（都叫 encoder-epoch-99-avg-1.int8.onnx），
             // 靠目录隔离区分；modelingUnit 一个是 cjkchar（按字）、一个是 bpe（按子词），
             // 写死会导致韩语识别出乱码。
-            fun firstExisting(role: String, fallback: String): File {
-                val mf = spec.files.firstOrNull { it.role == role }
-                val hit = mf?.candidates?.map { File(modelDir, it) }?.firstOrNull { it.exists() }
-                return hit ?: File(modelDir, fallback)
-            }
-            val encoderF = firstExisting("encoder", "encoder-epoch-99-avg-1.int8.onnx")
-            val decoderF = firstExisting("decoder", "decoder-epoch-99-avg-1.onnx")
-            val joinerF = firstExisting("joiner", "joiner-epoch-99-avg-1.onnx")
+            // 只传入通过完整性校验的那份，避免优先选中同目录残留的截断文件。
+            val encoderF = resolved.getValue("encoder")
+            val decoderF = resolved.getValue("decoder")
+            val joinerF = resolved.getValue("joiner")
             PlaybackLog.log(
                 "asr load model=${spec.id} unit=${spec.modelingUnit} " +
-                    "enc=${encoderF.name} dec=${decoderF.name} join=${joinerF.name}"
+                    "enc=${encoderF.name}(${encoderF.length()}) dec=${decoderF.name}(${decoderF.length()}) " +
+                    "join=${joinerF.name}(${joinerF.length()}) hotwords=${hotwordsFile != null}"
             )
             val recognizer = OfflineRecognizer(
                 config = OfflineRecognizerConfig(
@@ -899,10 +946,10 @@ object SpeechRecManager {
                             decoder = decoderF.absolutePath,
                             joiner = joinerF.absolutePath
                         ),
-                        tokens = File(modelDir, TOKENS_FILE).absolutePath,
+                        tokens = resolved.getValue("tokens").absolutePath,
                         // 韩语（bpe 切分）必须指到 bpe.model，否则加载直接失败
                         bpeVocab = if (spec.needsBpeModel) {
-                            File(modelDir, "bpe.model").absolutePath
+                            resolved.getValue("bpe").absolutePath
                         } else {
                             ""
                         },
@@ -916,121 +963,82 @@ object SpeechRecManager {
                 )
             )
             try {
-                // 3.1：窗长与重叠（B站粉丝反馈「识别歌词时会漏几个词，甚至会漏个小 30 秒去」）
-                //
-                // 旧参数 windowSec=30 / overlapSec=1.5 的问题是：
-                // **切点固定每 30 秒一刀，不管切在句中哪一处**。1.5 秒的重叠
-                // 只够接住「刚好跨切点的半个词」，对语速慢或长音（音声/ASRMR）
-                // 根本不够 —— 一个词被切断后，前半在上一窗被 emittedUntil 收走，
-                // 后半在下一窗却因时间戳早于边界而被丢掉，就是「漏几个词」。
-                //
-                // 改成 18 秒 + 3 秒重叠：
-                // - 窗越短，切点落进词中间的概率越低；
-                // - 3 秒足以覆盖一个完整的日语音节群/长音尾巴；
-                // - 总处理量只增加约 11%（21/18 vs 31.5/30），换来拼词明显更稳。
-                val windowSec = 18.0
-                val overlapSec = 3.0
-                val windowSamples = (16000 * (windowSec + overlapSec)).toInt()
-                val pending = ArrayDeque<FloatArray>()
-                var pendingSamples = 0
-                var eof = false
-                var emittedUntil = -1.0
-                var windowStart = 0.0
-
-                fun takeWindow(target: FloatArray): Int {
-                    var filled = 0
-                    while (filled < target.size && pending.isNotEmpty()) {
-                        val head = pending.first()
-                        val take = minOf(target.size - filled, head.size)
-                        System.arraycopy(head, 0, target, filled, take)
-                        filled += take
-                        if (take >= head.size) {
-                            pending.removeFirst()
-                        } else {
-                            pending[0] = head.copyOfRange(take, head.size)
-                        }
-                        pendingSamples -= take
+                val windows = AsrWindows(hop * 16000, (16000 * overlap).toInt())
+                var lastPreview = 0L
+                var dirty = false
+                fun recognize(startSample: Long, raw: FloatArray) {
+                    val start = startSample / 16000.0
+                    if (enhance?.hasSpeech(raw) == false) {
+                        skippedWindows++
+                        return
                     }
-                    return filled
+                    // 降噪后的信号只用于本次解码，下一窗始终从原始 PCM 取重叠区。
+                    val window = enhance?.denoise(raw)?.takeIf { it.isNotEmpty() } ?: raw
+                    val stream = recognizer.createStream()
+                    val seq = try {
+                        // 尾段过短时只补右侧静音，输出时间不能超出原音频。
+                        val input = if (window.size < 8000) window.copyOf(8000) else window
+                        stream.acceptWaveform(input, sampleRate = 16000)
+                        recognizer.decode(stream)
+                        val result = recognizer.getResult(stream)
+                        val textTokens = result.tokens
+                        val times = result.timestamps
+                        if (textTokens.size != times.size) {
+                            PlaybackLog.log("asr: token/timestamp mismatch ${textTokens.size}/${times.size}")
+                        }
+                        val duration = raw.size / 16000.0
+                        var previous = 0.0
+                        textTokens.mapIndexed { i, text ->
+                            val t = times.getOrNull(i)?.toDouble()?.takeIf { it.isFinite() } ?: previous
+                            previous = t.coerceIn(previous, duration)
+                            (start + previous) to text
+                        }
+                    } finally {
+                        stream.release()
+                    }
+                    decodedWindows++
+                    if (seq.isEmpty()) {
+                        emptyWindows++
+                        if (emptyWindows <= 10) PlaybackLog.log("asr empty window: start=${start}s length=${raw.size / 16000.0}s")
+                        return
+                    }
+                    stitch.add(start, seq)
+                    dirty = true
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    // 识别速度可能远高于播放速度。限频重建累计草稿，保留最后一个未定型的句子。
+                    if (lastPreview == 0L || now - lastPreview >= 700L) {
+                        val lines = tokensToLines(tokens)
+                        val stable = lines.takeWhile { it.endSec < start + hop - 0.12 }.size
+                        onWindowDone(lines, minOf(stable, (lines.size - 1).coerceAtLeast(0)), false)
+                        dirty = false
+                        lastPreview = now
+                    }
                 }
-
                 while (true) {
                     if (isCancelled()) {
+                        if (dirty) onWindowDone(tokensToLines(tokens), 0, false)
                         err("已取消")
                         return null
                     }
-                    // 凑窗：不满窗且未结束时持续拉队列（250ms 轮询以便响应取消）
-                    if (pendingSamples < windowSamples && !eof) {
-                        val item = try {
-                            queue.poll(250, java.util.concurrent.TimeUnit.MILLISECONDS)
-                        } catch (e: InterruptedException) {
-                            null
+                    when (val item = queue.poll(250, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                        null -> continue
+                        is FloatArray -> {
+                            samples += item.size
+                            windows.push(item, ::recognize)
                         }
-                        when (item) {
-                            null -> {}
-                            is FloatArray -> {
-                                pending.add(item)
-                                pendingSamples += item.size
-                            }
-                            is AsrError -> {
-                                err(item.msg)
-                                return null
-                            }
-                            else -> eof = true
+                        is AsrError -> {
+                            if (dirty) onWindowDone(tokensToLines(tokens), 0, false)
+                            err(item.msg)
+                            return null
                         }
-                        if (pendingSamples < windowSamples && !eof) continue
-                    }
-                    if (pendingSamples <= 0) {
-                        if (eof) break
-                        continue
-                    }
-                    // 识别一个窗
-                    var window = FloatArray(minOf(windowSamples, pendingSamples))
-                    takeWindow(window)
-                    // 3.1：先问 VAD「这段到底有没有人声」。没有就整窗跳过 ——
-                    // 纯音乐 / 间奏 / 前奏本来是识别不出内容的，送进去只会让模型硬猜，
-                    // 粉丝反馈的「冒出莫名其妙的一行」多半就是这么来的。
-                    // hasSpeech 返回 null（没开 VAD / 没模型 / 出错）时一律按「有语音」继续，
-                    // 增强是可选优化，绝不能因为它让整段识别失败。
-                    val speech = enhance?.hasSpeech(window)
-                    if (speech == false) {
-                        skippedWindows++
-                        windowStart += windowSec
-                        val rewindSkip = (16000 * overlapSec).toInt()
-                        if (window.size > rewindSkip) {
-                            pending.addFirst(
-                                window.copyOfRange(window.size - rewindSkip, window.size)
-                            )
-                            pendingSamples += rewindSkip
+                        else -> {
+                            windows.finish(::recognize)
+                            break
                         }
-                        continue
-                    }
-                    // 降噪（可关；对已混好的音乐可能削掉人声细节，所以默认关）
-                    enhance?.denoise(window)?.let { window = it }
-                    val stream = recognizer.createStream()
-                    stream.acceptWaveform(window, sampleRate = 16000)
-                    recognizer.decode(stream)
-                    val r = recognizer.getResult(stream)
-                    for (i in r.tokens.indices) {
-                        val t = windowStart + r.timestamps[i]
-                        if (t >= emittedUntil) {
-                            tokens.add(t to r.tokens[i])
-                            emittedUntil = t + 0.05
-                        }
-                    }
-                    stream.release()
-                    windowStart += windowSec
-                    // 实时：本窗结果立即切行上抛（UI 预览 / 逐窗翻译联动）
-                    if (r.tokens.isNotEmpty()) {
-                        onWindowDone(tokensToLines(tokens))
-                    }
-                    // 回退重叠区，下一窗从这里开始（重叠 token 由 emittedUntil 去重）
-                    val rewind = (16000 * overlapSec).toInt()
-                    if (window.size > rewind) {
-                        pending.addFirst(window.copyOfRange(window.size - rewind, window.size))
-                        pendingSamples += rewind
                     }
                 }
+                PlaybackLog.log("asr windows: hop=$hop overlap=$overlap audio=${samples/16000.0}s " +
+                    "decoded=$decodedWindows empty=$emptyWindows vadSkip=$skippedWindows seams=${stitch.matchedSeams}")
             } finally {
                 recognizer.release()
             }
@@ -1046,7 +1054,9 @@ object SpeechRecManager {
         PlaybackLog.log(
             "asr recognize done: ${tokens.size} tokens, $skippedWindows windows skipped by VAD"
         )
-        return tokensToLines(tokens)
+        val finalLines = tokensToLines(tokens)
+        if (finalLines.isNotEmpty()) onWindowDone(finalLines, finalLines.size, true)
+        return finalLines
     }
 
     private val sentenceEnds = "。！？!?.,、，…"

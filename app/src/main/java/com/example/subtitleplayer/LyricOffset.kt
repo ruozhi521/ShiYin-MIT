@@ -1,10 +1,6 @@
 package com.example.subtitleplayer
 
 import android.content.Context
-import java.nio.ByteBuffer
-import java.nio.charset.CharacterCodingException
-import java.nio.charset.CodingErrorAction
-import java.nio.charset.StandardCharsets
 
 /**
  * 歌词整体偏移（校准）。
@@ -18,6 +14,10 @@ import java.nio.charset.StandardCharsets
  * 与 SubtitleLine/LrcLine 解耦的纯逻辑，便于单测。
  */
 object LyricOffset {
+
+    // 主线程发起，后台结束。Activity 重建期间也不能开启第二次校准。
+    @Volatile internal var saving = false
+    @Volatile internal var fileRevision = 0L
 
     private const val PREFS_NAME = "lyric_offsets"
     private const val MAX_OFFSET_MS = 60_000
@@ -70,7 +70,7 @@ object LyricOffset {
         OFFSET_TAG_RE.find(text)?.groupValues?.get(1)?.toIntOrNull() ?: 0
 
     /**
-     * 生成带新 offset 标签的 lrc 文本：
+     * 仅供旧的纯字符串调用；文件写入必须走 LyricDocument.withOffset：
      * - 移除所有旧 offset 标签（解析器只认第一个，残留标签会造成双重偏移）
      * - offsetMs 为 0 时不再写入标签（恢复原样）
      */
@@ -79,29 +79,5 @@ object LyricOffset {
         return if (offsetMs == 0) stripped else "[offset:${offsetMs}]\n$stripped"
     }
 
-    // ---------- 文本解码（与 MediaPlaybackService 内嵌歌词同规则，公开给歌词写入用） ----------
-
-    fun decodeLrcText(bytes: ByteArray): String {
-        val data = if (bytes.size >= 3 &&
-            bytes[0] == 0xEF.toByte() &&
-            bytes[1] == 0xBB.toByte() &&
-            bytes[2] == 0xBF.toByte()
-        ) {
-            bytes.copyOfRange(3, bytes.size)
-        } else {
-            bytes
-        }
-        val decoder = StandardCharsets.UTF_8.newDecoder()
-            .onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT)
-        return try {
-            decoder.decode(ByteBuffer.wrap(data)).toString()
-        } catch (e: CharacterCodingException) {
-            try {
-                String(data, charset("GBK"))
-            } catch (e2: Exception) {
-                String(data, StandardCharsets.UTF_8)
-            }
-        }
-    }
+    fun decodeLrcText(bytes: ByteArray): String = LyricDocument.read(bytes).text
 }

@@ -37,7 +37,8 @@ internal class LyricStore(
     }
 
     data class Source(val uri: Uri?, val name: String, val bytes: ByteArray, val writable: Boolean) {
-        val text by lazy { LyricOffset.decodeLrcText(bytes) }
+        val document by lazy { LyricDocument.read(bytes) }
+        val text get() = document.text
     }
 
     private data class Child(val id: String, val name: String, val flags: Int)
@@ -100,6 +101,17 @@ internal class LyricStore(
 
     private fun write(uri: Uri, bytes: ByteArray) {
         checkNotNull(resolver.openOutputStream(uri, "wt")).use { it.write(bytes) }
+    }
+
+    fun writeOffset(source: Source, extra: Int) {
+        val next = source.document.withOffset(extra)
+        val key = audio.toString()
+        synchronized(LyricFiles.lock) {
+            check(LyricOffset.load(context, key) == extra) { "偏移已变化，请重新校准" }
+            replace(source, next)
+            LyricOffset.save(context, key, 0)
+            LyricOffset.fileRevision++
+        }
     }
 
     fun replace(source: Source, next: ByteArray): Unit = synchronized(LyricFiles.lock) {

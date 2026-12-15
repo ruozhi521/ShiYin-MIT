@@ -41,6 +41,7 @@ object LibraryCache {
         val app = context.applicationContext
         epoch.incrementAndGet()
         writer.execute {
+            HybridDirectoryIndex.clear(app)
             for (name in listOf(FILE_NAME, TAGS)) {
                 val file = File(app.filesDir, name)
                 if (file.exists() && !file.delete()) PlaybackLog.log("cache clear failed: $name")
@@ -67,8 +68,16 @@ object LibraryCache {
     }
 
     /** 仅在扫描线程调用。与曲库快照分开，以便只读缓存启动时跳过整张标签表。 */
-    internal fun loadTags(context: Context): Map<String, RawTags> =
-        writer.submit<Map<String, RawTags>> { readTags(File(context.filesDir, TAGS)) }.get()
+    internal fun loadTags(context: Context, timer: ScanTiming? = null): Map<String, RawTags> {
+        val tags = writer.submit<Map<String, RawTags>> {
+            val start = android.os.Debug.threadCpuTimeNanos()
+            val result = readTags(File(context.filesDir, TAGS))
+            timer?.cacheReaderCpuNs = android.os.Debug.threadCpuTimeNanos() - start
+            result
+        }.get()
+        timer?.mark("cacheLoad")
+        return tags
+    }
 
     private fun readTags(file: File): MutableMap<String, RawTags> {
         val map = HashMap<String, RawTags>()
@@ -357,7 +366,7 @@ object LibraryCache {
             MusicLibrary(
                 playlists = playlists,
                 allSongs = songs,
-                lyrics = lyrics,
+                lyrics = indexedLyrics(lyrics),
                 folderCovers = covers
             )
         } catch (e: Exception) {

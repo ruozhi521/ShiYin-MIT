@@ -28,11 +28,6 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.net.Uri
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.charset.CharacterCodingException
-import java.nio.charset.Charset
-import java.nio.charset.CodingErrorAction
-import java.nio.charset.StandardCharsets
 
 /**
  * 前台播放服务：持有 MediaPlayer，提供通知栏/锁屏控制，独立于 Activity 存活，
@@ -48,6 +43,9 @@ class MediaPlaybackService : Service() {
         fun onProgress(position: Int, duration: Int, lyricIndex: Int)
 
         fun onPlayStateChanged(playing: Boolean)
+
+        /** 队列、当前下标或队列中任一首歌的标签变化。 */
+        fun onQueueChanged() {}
 
         /** 声道反转开关变化（3.0.3）。默认空实现，避免所有实现类被迫改动。 */
         fun onChannelFlipChanged(on: Boolean) {}
@@ -488,8 +486,9 @@ class MediaPlaybackService : Service() {
         resumeMs: Int = 0,
         forcePlay: Boolean = false
     ) {
+        if (index !in songs.indices) return
         savePosition() // 切歌单/列表点击前保存当前歌位置
-        this.songs = songs
+        if (this.songs !== songs) this.songs = java.util.Collections.unmodifiableList(ArrayList(songs))
         this.index = index
         this.lyricMap = lyricMap
         this.pendingResumeMs = resumeMs
@@ -527,6 +526,17 @@ class MediaPlaybackService : Service() {
     }
 
     fun currentIndex(): Int = index
+
+    /** 服务只替换快照，浏览列表的排序和增删不会改动正在播放的队列。 */
+    fun queueSnapshot(): List<Song> = songs
+
+    /** 点击可能来自重绑前的旧行。只在该位置仍是同一首时播放，使用服务最新的标签。 */
+    fun playQueueItem(position: Int, expectedUri: Uri): Song? {
+        val song = songs.getOrNull(position) ?: return null
+        if (song.uri != expectedUri) return null
+        startPlaylist(songs, position, lyricMap)
+        return song
+    }
 
     /** 当前引擎是否正在出声（两引擎通用）。 */
     private fun engineIsPlaying(): Boolean = try {
@@ -871,6 +881,7 @@ class MediaPlaybackService : Service() {
 
     /** 让新绑定的客户端立即拿到当前完整状态。 */
     fun pushState() {
+        listener?.onQueueChanged()
         listener?.onSongChanged(currentSong(), lyricLines, lyricName)
         if (isPrepared) {
             // 3.0.8：与进度轮询保持一致，seek 期间也报目标值
@@ -994,6 +1005,7 @@ class MediaPlaybackService : Service() {
         lyriconBridge.syncSong(song, lyricLines, lyricTrans, 0)
         desktopLyrics?.updateLyrics(lyricLines, lyricTrans, 0)
         loadNotificationArtwork(song)
+        listener?.onQueueChanged()
         listener?.onSongChanged(song, lyricLines, lyricName)
 
         if (engineShouldUseExo()) startExo(song) else startMp(song)
@@ -1421,6 +1433,8 @@ class MediaPlaybackService : Service() {
         pendingLyrics?.cancel(false)
         pendingLyrics = lyricWorker.submit {
             if (ticket != lyricTicket) return@submit
+            // 文件偏移与本机偏移要取自同一次校准，避免读到写入前后的混合结果。
+            val revision = synchronized(LyricFiles.lock) { LyricOffset.fileRevision }
             val source = try {
                 parseLyric(song, refs)
             } catch (e: Exception) {
@@ -1429,13 +1443,17 @@ class MediaPlaybackService : Service() {
             }
             if (ticket != lyricTicket) return@submit
             val raw = source?.first.orEmpty()
-            val offset = runCatching { LyricOffset.load(this, song.uri.toString()) }.getOrDefault(0)
+            val offset = synchronized(LyricFiles.lock) { LyricOffset.load(this, song.uri.toString()) }
             val lines = if (offset != 0) LyricOffset.applyToLines(raw, offset) else raw
             val page = if (lines.isEmpty()) null else runCatching {
                 TranslationVault.open(this, song.uri.toString(), lines)
             }.getOrNull()
             handler.post {
                 if (ticket != lyricTicket || currentSong()?.uri != song.uri) return@post
+                if (revision != LyricOffset.fileRevision) {
+                    requestLyrics(song, keepOnMiss)
+                    return@post
+                }
                 loadingLyrics = false
                 if (keepOnMiss && lines.isEmpty() && lyricLines.isNotEmpty()) return@post
                 lyricLines = lines
@@ -1616,7 +1634,10 @@ class MediaPlaybackService : Service() {
         if (songs.isEmpty()) return
         val byUri = library.allSongs.associateBy { it.uri }
         val before = currentSong()
-        songs = songs.map { byUri[it.uri] ?: it }
+        val updated = songs.map { byUri[it.uri] ?: it }
+        if (updated == songs) return
+        songs = java.util.Collections.unmodifiableList(updated)
+        listener?.onQueueChanged()
         if (currentSong() != before) {
             loadNotificationArtwork(currentSong())
             listener?.onSongChanged(currentSong(), lyricLines, lyricName)
@@ -1867,29 +1888,5 @@ class MediaPlaybackService : Service() {
         }
     }
 
-    // ---------- 文本解码（与旧代码一致） ----------
-
-    private fun decodeText(bytes: ByteArray): String {
-        val data = if (bytes.size >= 3 &&
-            bytes[0] == 0xEF.toByte() &&
-            bytes[1] == 0xBB.toByte() &&
-            bytes[2] == 0xBF.toByte()
-        ) {
-            bytes.copyOfRange(3, bytes.size)
-        } else {
-            bytes
-        }
-        val decoder = StandardCharsets.UTF_8.newDecoder()
-            .onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT)
-        return try {
-            decoder.decode(ByteBuffer.wrap(data)).toString()
-        } catch (e: CharacterCodingException) {
-            try {
-                String(data, Charset.forName("GBK"))
-            } catch (e2: Exception) {
-                String(data, StandardCharsets.UTF_8)
-            }
-        }
-    }
+    private fun decodeText(bytes: ByteArray): String = LyricOffset.decodeLrcText(bytes)
 }

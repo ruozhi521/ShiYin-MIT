@@ -186,15 +186,17 @@ object NameOrder {
         synchronized(keyCache) {
             keyCache[src]?.let { return it }
         }
-        val provider = providerNonBlocking()
-        val v = sortKey(src, provider)
-        // ⚠️ 主线程 + 拼音未就绪时算出的键是**退化键**（按码位），
-        // 绝不能写进缓存 —— 否则预热完成后仍会命中这批错键，
-        // 中文排序会永久错乱（表现：改了排序设置但顺序不变）。
-        if (provider != null || pinyinReady) {
+        // 无汉字的名字无需拉起 ICU。记录取源前的状态，避免预热刚好完成时缓存退化键。
+        val needsPinyin = src.any { isHan(it) }
+        val ready = pinyinReady
+        val source = if (needsPinyin) providerNonBlocking() else null
+        val v = normalize(src, source)
+        if (!needsPinyin || source != null || ready) {
             synchronized(keyCache) {
-                if (keyCache.size > KEY_CACHE_MAX) keyCache.clear()
-                keyCache[src] = v
+                if (!needsPinyin || source === provider) {
+                    if (keyCache.size > KEY_CACHE_MAX) keyCache.clear()
+                    keyCache[src] = v
+                }
             }
         }
         return v
@@ -250,8 +252,11 @@ object NameOrder {
         // 而音乐库里大量是纯英文、纯假名、纯数字的歌名（日文歌尤其多）。
         // 不加判断的话，几千首歌的库在主线程转写几千次 —— 实机表现就是启动明显变慢。
         // 而纯英文/假名本来没有汉字可转，转了也是原样返回，纯属浪费。
-        val hasHan = src.any { isHan(it) }
-        val converted = if (toPinyin != null && hasHan) {
+        return normalize(src, if (src.any { isHan(it) }) toPinyin else null)
+    }
+
+    private fun normalize(src: String, toPinyin: ((String) -> String)?): String {
+        val converted = if (toPinyin != null) {
             try {
                 toPinyin(src)
             } catch (e: Throwable) {
@@ -317,17 +322,19 @@ object NameOrder {
                 while (i < a.length && a[i].isDigit()) i++
                 val sj = j
                 while (j < b.length && b[j].isDigit()) j++
-                val segA = a.substring(si, i)
-                val segB = b.substring(sj, j)
-                val numA = segA.trimStart('0')
-                val numB = segB.trimStart('0')
-                // 有效位数不同 → 位数多的数值更大
-                if (numA.length != numB.length) return numA.length - numB.length
-                // 位数相同 → 字典序即数值序
-                val c = numA.compareTo(numB)
-                if (c != 0) return c
-                // 数值相等：前导零多的排后面，保证全序稳定
-                if (segA.length != segB.length) return segA.length - segB.length
+                // 直接比较原串区间，避免每次比较为数字和去零后的数字创建子串。
+                var x = si
+                var y = sj
+                while (x < i && a[x] == '0') x++
+                while (y < j && b[y] == '0') y++
+                val digits = (i - x) - (j - y)
+                if (digits != 0) return digits
+                while (x < i) {
+                    val c = a[x++].compareTo(b[y++])
+                    if (c != 0) return c
+                }
+                val width = (i - si) - (j - sj)
+                if (width != 0) return width
             } else {
                 if (ca != cb) return ca.compareTo(cb)
                 i++

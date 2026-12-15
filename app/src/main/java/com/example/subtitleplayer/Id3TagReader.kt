@@ -95,8 +95,13 @@ class Id3TagReader private constructor() {
                 val skipped = input.skip(left.toLong()).toInt()
                 if (skipped > 0) left -= skipped
                 else {
-                    input.readByte()
-                    left--
+                    // 部分 SAF 管道不支持 skip，逐字节读大 APIC 会产生大量调用。
+                    val scratch = ByteArray(minOf(left, 8192))
+                    while (left > 0) {
+                        val n = minOf(left, scratch.size)
+                        input.readFully(scratch, 0, n)
+                        left -= n
+                    }
                 }
             }
         }

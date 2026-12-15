@@ -1,7 +1,17 @@
 package com.example.subtitleplayer
 
+import ai.onnxruntime.OnnxJavaType
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
 import android.content.Context
+import android.net.Uri
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.nio.FloatBuffer
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /**
  * 识别用的音频增强：VAD（语音活动检测）与降噪（3.1）。
@@ -41,11 +51,16 @@ object AsrEnhance {
 
     /** 文件合理性下限（实测：VAD 2,327,524 B、GTCRN 535,638 B，都留足余量）。 */
     private const val VAD_MIN_BYTES = 1_000_000L
+    // 手动模型独立存放，仅验证成功后发布。下载文件继续使用原来的下限。
+    private const val IMPORTED_VAD = "silero_vad_imported.onnx"
+    private const val IMPORT_MIN = 256 * 1024L
+    private const val IMPORT_MAX = 8 * 1024 * 1024L
     private const val DENOISE_MIN_BYTES = 200_000L
 
     // ---------- 原生崩溃哨兵（3.1.1） ----------
 
     private const val PREFS = "asr_enhance"
+    private const val KEY_VAD_SOURCE = "vad_source"
     private const val KEY_DENOISE_PENDING = "denoise_pending"
 
     private fun prefs(context: Context) =
@@ -82,9 +97,175 @@ object AsrEnhance {
     fun enhanceDir(context: Context): File =
         File(context.filesDir, "asr_enhance").apply { mkdirs() }
 
-    fun vadModelFile(context: Context): File? {
-        val f = File(enhanceDir(context), VAD_FILE)
-        return if (f.isFile && f.length() >= VAD_MIN_BYTES) f else null
+    internal enum class VadSource(val fileName: String, val label: String) {
+        DOWNLOADED(VAD_FILE, "下载版"),
+        IMPORTED(IMPORTED_VAD, "导入版");
+
+        fun available(dir: File): Boolean {
+            val file = File(dir, fileName)
+            return file.isFile && when (this) {
+                DOWNLOADED -> file.length() >= VAD_MIN_BYTES
+                IMPORTED -> file.length() in IMPORT_MIN..IMPORT_MAX
+            }
+        }
+    }
+
+    internal data class VadModels(val available: List<VadSource>, val current: VadSource?)
+
+    // 旧版没有来源设置，两份都在时沿用导入版优先。
+    internal fun vadModels(dir: File, saved: String?): VadModels {
+        val available = VadSource.entries.filter { it.available(dir) }
+        val current = available.find { it.name == saved }
+            ?: VadSource.IMPORTED.takeIf { it in available }
+            ?: available.firstOrNull()
+        return VadModels(available, current)
+    }
+
+    @Synchronized
+    internal fun vadModels(context: Context): VadModels {
+        val saved = prefs(context).getString(KEY_VAD_SOURCE, null)
+        val models = vadModels(enhanceDir(context), saved)
+        // 将回退结果也记住，补下缺失的文件时不再悄悄切回。
+        if (saved != models.current?.name) {
+            saveVadSource(context, models.current, if (saved == null) "initial" else "fallback from=$saved")
+        }
+        return models
+    }
+
+    @Synchronized
+    private fun saveVadSource(context: Context, source: VadSource?, reason: String) {
+        prefs(context).edit().putString(KEY_VAD_SOURCE, source?.name).apply()
+        PlaybackLog.log("asr vad selected=${source?.name ?: "none"} reason=$reason")
+    }
+
+    @Synchronized
+    internal fun chooseVad(context: Context, source: VadSource): Boolean {
+        if (!source.available(enhanceDir(context))) return false
+        saveVadSource(context, source, "manual")
+        return true
+    }
+
+    fun vadModelFile(context: Context): File? =
+        vadModels(context).current?.let { File(enhanceDir(context), it.fileName) }
+
+    internal fun selectVad(dir: File, saved: String? = null): File? =
+        vadModels(dir, saved).current?.let { File(dir, it.fileName) }
+
+    private class VadError(message: String) : Exception(message)
+
+    /** 回调在后台线程执行，null 表示已成功替换。 */
+    fun importVad(context: Context, uri: Uri, onDone: (String?) -> Unit) {
+        val app = context.applicationContext
+        Thread({
+            val error = try {
+                installVad(enhanceDir(app)) {
+                    app.contentResolver.openInputStream(uri)
+                        ?: throw VadError("无法打开文件，请重新选择本地 ONNX 模型。")
+                }
+                // 只有试运行和原子替换均已成功，才改变选择。VAD 开关由用户单独控制。
+                saveVadSource(app, VadSource.IMPORTED, "import")
+                null
+            } catch (e: VadError) {
+                e.message
+            } catch (_: SecurityException) {
+                "没有读取权限，请重新选择模型文件。"
+            } catch (_: IOException) {
+                "无法读写模型，请检查文件是否可用、存储空间是否充足。"
+            } catch (_: LinkageError) {
+                "无法加载 ONNX 运行库，当前设备无法验证模型。"
+            } catch (_: OutOfMemoryError) {
+                "可用内存不足，无法验证模型。"
+            } catch (_: Exception) {
+                "模型损坏或无法试运行，请选择支持 16 kHz 的单文件 Silero VAD ONNX 模型。"
+            }
+            onDone(error)
+        }, "SileroVadImport").start()
+    }
+
+    internal fun installVad(dir: File, open: () -> InputStream) {
+        val tmp = File.createTempFile("vad-", ".tmp", dir)
+        try {
+            open().use { input ->
+                val buf = ByteArray(16384)
+                var size = 0L
+                tmp.outputStream().use { out ->
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (n == 0) throw IOException()
+                        size += n
+                        if (size > IMPORT_MAX) throw VadError("文件超过 8 MiB，请选择 Silero VAD 小模型。")
+                        out.write(buf, 0, n)
+                    }
+                    if (size < IMPORT_MIN) throw VadError("文件小于 256 KiB，请检查模型是否完整。")
+                    out.fd.sync()
+                }
+            }
+            // 从内存加载，避免按用户提供的模型路径查找外部权重。
+            verifyVad(tmp.readBytes())
+            // 同目录原子改名。若文件系统不支持，保留当前模型，禁止退回覆盖复制。
+            Files.move(tmp.toPath(), File(dir, IMPORTED_VAD).toPath(),
+                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    // sherpa-onnx v1.13.5 silero-vad-model.cc 按位置检查、传参，不能用无序集合比较。
+    internal enum class VadLayout(val inputs: List<String>, val outputs: List<String>) {
+        V5(listOf("input", "state", "sr"), listOf("output", "stateN")),
+        V4(listOf("input", "sr", "h", "c"), listOf("output", "hn", "cn")),
+        K2(listOf("x", "h", "c"), listOf("prob", "new_h", "new_c"))
+    }
+
+    internal fun vadLayout(inputs: List<String>, outputs: List<String>) =
+        VadLayout.entries.singleOrNull { it.inputs == inputs && it.outputs == outputs }
+            ?: throw VadError("模型输入输出名称或顺序不兼容，仅支持 Silero VAD v5、v4 或 k2 导出格式。")
+
+    private fun verifyVad(bytes: ByteArray) {
+        val env = OrtEnvironment.getEnvironment()
+        OrtSession.SessionOptions().use { options ->
+            options.setIntraOpNumThreads(1)
+            env.createSession(bytes, options).use { session ->
+                val layout = vadLayout(session.inputNames.toList(), session.outputNames.toList())
+                val v5 = layout == VadLayout.V5
+                val samples = if (v5) 512 + 64 else 512
+                val width = if (v5) 128 else 64
+                val stateShape = longArrayOf(2, 1, width.toLong())
+                val feed = linkedMapOf<String, OnnxTensor>()
+                try {
+                    for (name in layout.inputs) {
+                        feed[name] = when (name) {
+                            "input", "x" -> OnnxTensor.createTensor(env,
+                                FloatBuffer.allocate(samples), longArrayOf(1, samples.toLong()))
+                            "sr" -> OnnxTensor.createTensor(env, longArrayOf(16000L))
+                            else -> OnnxTensor.createTensor(env, FloatBuffer.allocate(2 * width), stateShape)
+                        }
+                    }
+                    // 由 ORT 校验实际输入类型和维度，再检查下一帧要复用的状态。
+                    session.run(feed).use { result ->
+                        for (i in layout.outputs.indices) {
+                            val tensor = result[i] as? OnnxTensor
+                            if (tensor == null || tensor.info.type != OnnxJavaType.FLOAT)
+                                throw VadError("模型输出类型不兼容，需要浮点张量。")
+                            if (i == 0) {
+                                if (tensor.info.numElements != 1L || tensor.floatBuffer.get(0) !in 0f..1f)
+                                    throw VadError("试运行返回的语音概率无效。")
+                            } else {
+                                if (!tensor.info.shape.contentEquals(stateShape))
+                                    throw VadError("模型返回的状态维度不兼容。")
+                                val values = tensor.floatBuffer
+                                while (values.hasRemaining()) {
+                                    if (!values.get().isFinite()) throw VadError("试运行返回的状态数值无效。")
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    feed.values.forEach { it.close() }
+                }
+            }
+        }
     }
 
     fun denoiseModelFile(context: Context): File? {
@@ -97,7 +278,7 @@ object AsrEnhance {
     fun hasDenoise(context: Context): Boolean = denoiseModelFile(context) != null
 
     /**
-     * 下载增强模型（VAD 必下，降噪按需）。
+     * 只补齐所请求的下载版 VAD 或降噪模型，不覆盖已有模型。
      *
      * 刻意**不复用** ASR 那套按角色/多镜像的下载器：这里只有两个单文件、
      * 来源固定，套那套反而绕。失败就是失败，用户再点一次即可。
@@ -112,7 +293,7 @@ object AsrEnhance {
         Thread {
             val dir = enhanceDir(context)
             try {
-                if (wantVad && !hasVad(context)) {
+                if (wantVad && !VadSource.DOWNLOADED.available(dir)) {
                     onProgress("VAD")
                     if (!fetch(VAD_URLS, File(dir, VAD_FILE), VAD_MIN_BYTES)) {
                         onDone(false, "VAD 模型下载失败"); return@Thread
@@ -141,22 +322,22 @@ object AsrEnhance {
                 conn.instanceFollowRedirects = true
                 conn.setRequestProperty("User-Agent", "ShiYin/3.1")
                 conn.setRequestProperty("Accept-Encoding", "identity")
-                if (conn.responseCode !in 200..299) {
+                try {
+                    if (conn.responseCode !in 200..299) continue
+                    // 后台补下载可被重复触发。每次独立暂存，不向识别会话暴露半份文件。
+                    val tmp = File.createTempFile(target.name, ".tmp", target.parentFile)
+                    try {
+                        conn.inputStream.use { input ->
+                            tmp.outputStream().use { out -> input.copyTo(out) }
+                        }
+                        if (tmp.length() < minBytes) continue
+                        Files.move(tmp.toPath(), target.toPath(),
+                            StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                    } finally {
+                        tmp.delete()
+                    }
+                } finally {
                     conn.disconnect()
-                    continue
-                }
-                val tmp = File(target.parentFile, target.name + ".tmp")
-                conn.inputStream.use { input ->
-                    tmp.outputStream().use { out -> input.copyTo(out) }
-                }
-                conn.disconnect()
-                if (tmp.length() < minBytes) {
-                    tmp.delete()
-                    continue
-                }
-                if (!tmp.renameTo(target)) {
-                    tmp.copyTo(target, overwrite = true)
-                    tmp.delete()
                 }
                 PlaybackLog.log("asr enhance OK ${target.name} ${target.length()}B")
                 return true
@@ -193,13 +374,16 @@ object AsrEnhance {
             val v = vad ?: return null
             return try {
                 v.acceptWaveform(samples)
-                val detected = v.isSpeechDetected()
-                // VAD 是累积式的：判断完必须清空，否则下一个窗会带着上一窗的结论
-                v.reset()
-                detected
+                val active = v.isSpeechDetected()
+                // 句子若在窗口中段已结束，检测器此时可能处在静音，但队列里已有语音段。
+                v.flush()
+                active || !v.empty()
             } catch (e: Throwable) {
                 PlaybackLog.log("asr vad THREW: ${e.message}")
                 null
+            } finally {
+                runCatching { v.clear() }
+                runCatching { v.reset() }
             }
         }
 
@@ -261,7 +445,12 @@ object AsrEnhance {
         wantDenoise: Boolean,
         sampleRate: Int = 16000
     ): Session {
-        val vad = if (wantVad) buildVad(context, sampleRate) else null
+        // 整次识别只解析一次来源，窗口之间不重读偏好或模型文件。
+        val source = vadModels(context).current
+        PlaybackLog.log("asr enhance: VAD selected=${source?.name ?: "none"} enabled=$wantVad")
+        val vad = if (wantVad && source != null) {
+            buildVad(File(enhanceDir(context), source.fileName), sampleRate)
+        } else null
         // 3.1.1：上次就是在这一步把进程搞死的 → 这次别再试，直接按「不降噪」跑。
         // 用户的开关保持原样（不改他的设置），只是这一轮不用它。
         val denoiseAllowed = wantDenoise && !denoiseCrashedLastTime(context)
@@ -281,8 +470,7 @@ object AsrEnhance {
         return Session(vad, denoiser, sampleRate) { markDenoiseOk(app) }
     }
 
-    private fun buildVad(context: Context, sampleRate: Int): com.k2fsa.sherpa.onnx.Vad? {
-        val model = vadModelFile(context) ?: return null
+    private fun buildVad(model: File, sampleRate: Int): com.k2fsa.sherpa.onnx.Vad? {
         return try {
             // ⚠️ 一律用**位置参数**：这些类在 Java 侧可见的签名里参数名不可见，
             // 写命名参数会直接编译失败，而且报错信息很难懂。
