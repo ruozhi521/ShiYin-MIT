@@ -1367,6 +1367,14 @@
                     android:text="@string/trans_settings" />
             </LinearLayout>
 
+            <Button
+                android:id="@+id/btnTranslationManager"
+                style="@style/BtnStyle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="@string/translation_manager" />
+
             <LinearLayout style="@style/SettingsBtnRow"
                 android:layout_marginTop="4dp">
 

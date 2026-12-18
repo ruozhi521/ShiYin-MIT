@@ -597,5 +597,6 @@
     <string name="settings_group_appearance_title">外观与主题</string>
     <string name="settings_group_appearance_desc">界面字号、主题色、封面背景</string>
     <string name="settings_group_tools_title">工具与数据</string>
-    <string name="settings_group_tools_desc">歌词识别、翻译设置、运行日志、已隐藏内容、关于</string>
+    <string name="translation_manager">译文管理</string>
+    <string name="settings_group_tools_desc">歌词识别、翻译设置、译文管理、运行日志、已隐藏内容、关于</string>
 </resources>

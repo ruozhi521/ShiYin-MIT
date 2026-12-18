@@ -2,6 +2,7 @@ package com.example.subtitleplayer
 
 import android.content.Context
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.File
 
 typealias TranslationCacheStore =
@@ -18,15 +19,15 @@ object LyricTranslationCache {
     private val lock = Any()
 
     private fun parse(text: String): TranslationCacheStore {
-        val root = JSONObject(text)
+        val input = JSONTokener(text)
+        val root = JSONObject(input)
+        require(input.nextClean() == '\u0000')
         val store: TranslationCacheStore = HashMap()
-        val keys = root.keys()
-        if (!keys.hasNext()) return store
-
-        val firstKey = keys.next()
-        val firstValue = root.optJSONObject(firstKey) ?: return store
-        val firstInnerKey = firstValue.keys().let { if (it.hasNext()) it.next() else null }
-        val isLegacy = firstInnerKey != null && firstInnerKey.toIntOrNull() != null
+        // 第一首歌可能没有译文。只把直接含「行号 -> 字符串」的旧格式归到 openai。
+        val isLegacy = root.keys().asSequence().any { key ->
+            val value = root.optJSONObject(key) ?: return@any false
+            value.keys().asSequence().any { it.toIntOrNull() != null && value.opt(it) is String }
+        }
         if (isLegacy) {
             store[LEGACY_PROVIDER] = parseUriMap(root)
             return store
@@ -45,7 +46,11 @@ object LyricTranslationCache {
             val obj = root.optJSONObject(uri) ?: return@forEach
             val inner = HashMap<Int, String>()
             obj.keys().forEach { key ->
-                key.toIntOrNull()?.let { inner[it] = obj.optString(key) }
+                val line = key.toIntOrNull()
+                val value = obj.opt(key)
+                if (line != null && line >= 0 && line.toString() == key && value is String) {
+                    inner[line] = value
+                }
             }
             map[uri] = inner
         }
@@ -58,7 +63,7 @@ object LyricTranslationCache {
                 val file = File(context.filesDir, name)
                 if (!file.exists()) continue
                 try {
-                    return parse(file.readText())
+                    return parse(file.readBytes().decodeToString(throwOnInvalidSequence = true))
                 } catch (_: Exception) {
                     // 主文件损坏时继续尝试 .bak。
                 }

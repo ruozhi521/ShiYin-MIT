@@ -1593,6 +1593,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         updateQueueDialog?.invoke(null)
+        translationManager.close()
         super.onDestroy()
         cancelImmersion()
         // 3.1：玻璃刷新循环持有 Handler，不放会一直重绘并泄漏 Activity
@@ -5589,6 +5590,10 @@ class MainActivity : AppCompatActivity() {
             settingsDialog?.dismiss()
             showAboutDialog()
         }
+        view.findViewById<Button>(R.id.btnTranslationManager).setOnClickListener {
+            settingsDialog?.dismiss()
+            showTranslationManager()
+        }
         view.findViewById<Button>(R.id.btnTransSettings).setOnClickListener {
             settingsDialog?.dismiss()
             showTransSettingsDialog()
@@ -7781,6 +7786,8 @@ class MainActivity : AppCompatActivity() {
             labels.add("查看历史译文")
             actions.add { showPreviousTranslations(sheet) }
         }
+        labels.add(getString(R.string.translation_manager))
+        actions.add { showTranslationManager() }
         if (hasTrans || sheet?.hasHistory() == true) {
             labels.add(getString(R.string.delete))
             actions.add { deleteCurrentTranslation() }
@@ -7814,6 +7821,21 @@ class MainActivity : AppCompatActivity() {
             if (where != null) toast(getString(R.string.trans_export_done, where))
             else toast(getString(R.string.trans_export_failed))
         }
+    }
+
+    private val translationManager by lazy {
+        TranslationManagerDialog(this, { AccentDialogBuilder(this) }) {
+            translationPage?.let { refreshTranslations(it) }
+        }
+    }
+
+    private fun showTranslationManager() {
+        val lib = library
+        if (lib == null || lib.allSongs.isEmpty()) {
+            toast("请先扫描音乐库，再找回旧版译文")
+            return
+        }
+        translationManager.show(lib, translationProvider().displayName)
     }
 
     private fun showPreviousTranslations(sheet: TranslationVault.Page) {
