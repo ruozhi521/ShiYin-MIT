@@ -364,7 +364,7 @@ class LibraryScanner(
                     if (second != stem) root.lyrics["$folder/${lower(second)}"] = ref
                 }
                 mime.startsWith("image/") || ext in imageExts ->
-                    root.images.getOrPut(folder) { mutableListOf() }.add(name.lowercase() to uri())
+                    root.images.getOrPut(folder) { mutableListOf() }.add(name to uri())
             }
         }
         if (first < root.files.size) entry?.let { uri ->
@@ -481,11 +481,11 @@ class LibraryScanner(
             // 原来的写法覆盖不到音声素材的实际命名 —— `RJ01234567_img_main.jpg`、
             // `パッケージ.png`、`（封面）（有logo）.png` 一个都不命中，
             // 于是退化成按名称取第一个，常挑到 `サンプル1.jpg` 这种试听截图。
-            val best = candidates.minWithOrNull { a, b -> CoverPickRules.compare(a.first, b.first) }
+            val best = candidates.minWithOrNull(::compareImages)
                 ?: continue
             out[folder] = best.second
         }
-        applyChildFolderCovers(out, foldersWithSongs)
+        applyChildFolderCovers(out, foldersWithSongs, libraryFolders)
         // 3.0.6：**向下继承** —— 最常见的情形是「根目录放一张图，各子文件夹都没有」，
         // 那种图通常就是整张碟的封面。不继承的话，只有根目录那层有封面，
         // 用户点进子文件夹又全变回文件夹图标，看起来就像「封面识别没生效」。
@@ -503,6 +503,12 @@ class LibraryScanner(
             }
         }
         return out
+    }
+
+    // 不同图片目录可能各有一张 cover.jpg，不能依赖提供方返回顺序。
+    private fun compareImages(a: Pair<String, Uri>, b: Pair<String, Uri>): Int {
+        val byName = CoverPickRules.compare(a.first, b.first)
+        return if (byName != 0) byName else a.second.compareTo(b.second)
     }
 
     /**
@@ -523,23 +529,28 @@ class LibraryScanner(
      *
      * 限定条件（避免又去捡壁纸）：
      * - 只往下找**一层**（RJ 号目录底下的一级子目录），不深挖整棵树；
-     * - 只考虑**没有歌曲、也没有祖先关系**的纯图片子目录；
+     * - 跳过含音频的子树。只有分碟、没有本层歌曲时，仅从专门的图片目录取图；
+     * - 扫描根可能包含许多作品，仅当根层有歌曲时才从专门的图片目录补图；
      * - 只补空缺，不覆盖目录自己已有的封面。
      */
     private fun applyChildFolderCovers(
         out: MutableMap<String, Uri>,
-        foldersWithSongs: Set<String>
+        foldersWithSongs: Set<String>,
+        libraryFolders: Set<String>
     ) {
         if (coverCandidates.isEmpty()) return
         // 每个图片目录只检查自己的直接父目录，避免歌单数 × 图片目录数次比较。
         val best = HashMap<String, Pair<String, Uri>>()
         for ((folder, candidates) in coverCandidates) {
-            if (folder in foldersWithSongs || '/' !in folder) continue
-            val parent = folder.substringBeforeLast('/')
-            if (parent !in foldersWithSongs || parent in out) continue
+            if (folder in libraryFolders) continue
+            val parent = parentFolderOf(folder) ?: continue
+            if (parent !in libraryFolders || parent in out) continue
+            if (parent == DEFAULT_FOLDER && parent !in foldersWithSongs) continue
+            if ((parent == DEFAULT_FOLDER || parent !in foldersWithSongs) &&
+                folder.substringAfterLast('/').lowercase(Locale.ROOT) !in ART_DIRS) continue
             for (candidate in candidates) {
                 val previous = best[parent]
-                if (previous == null || CoverPickRules.compare(candidate.first, previous.first) < 0) {
+                if (previous == null || compareImages(candidate, previous) < 0) {
                     best[parent] = candidate
                 }
             }
@@ -565,6 +576,7 @@ class LibraryScanner(
     }
 
     companion object {
+        private val ART_DIRS = setOf("画像", "图片", "封面", "cover", "covers", "images", "artwork")
         private const val WORKERS = 3
         private val workers = java.util.concurrent.Executors.newFixedThreadPool(WORKERS)
         const val DEFAULT_FOLDER = "根目录"

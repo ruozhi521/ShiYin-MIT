@@ -175,6 +175,10 @@
     <string name="theme_entry">主题</string>
     <string name="bg_title">背景图</string>
     <string name="bg_set">选择背景图</string>
+    <string name="bg_crop_title">裁剪背景图</string>
+    <string name="bg_crop_hint">双指缩放，拖动调整位置</string>
+    <string name="bg_crop_reset">重置</string>
+    <string name="bg_crop_apply">设为背景</string>
     <string name="bg_clear">清除背景图</string>
     <string name="bg_saved">背景图已更新</string>
     <string name="bg_saved_cover_bg_on">背景图已更新（「封面背景」开启中，有封面时以封面为先）</string>
@@ -316,6 +320,8 @@
     <string name="offset_in_app_only">这种歌词（内嵌 / vtt / txt）不支持写偏移，已在应用内生效并记住</string>
     <string name="offset_busy_asr">正在识别歌词，稍后再校准</string>
     <string name="auto_trans">自动翻译非中文歌词</string>
+    <string name="link_lyrics">为当前音轨关联歌词或字幕</string>
+    <string name="link_lyrics_hint">可选不同名的 LRC、VTT、SRT 或 TXT。手动关联优先于内嵌和同名歌词，文件不可用时自动回退。</string>
     <string name="lyric_embedded_first">内嵌歌词优先</string>
     <string name="lyric_embedded_first_hint">关（默认）：同目录的 .lrc/.vtt 优先，没有才用歌里嵌的歌词。\n开：先用歌里嵌的歌词，没有才用 .lrc。\n需要改的场景：.lrc 是别的版本配的、时间轴对不上。</string>
     <string name="auto_trans_hint">开启后播放外语歌曲时自动翻译：只翻译非中文歌词，每首歌只翻译一遍，结果本地缓存</string>
@@ -364,7 +370,7 @@
     <string name="asr_model_deleted">已删除识别模型</string>
     <string name="asr_delete_failed">删除失败（可到系统设置 → 应用 → 拾音 → 存储里清除数据）</string>
     <string name="asr_import_done">已导入 %1$d 个模型文件</string>
-    <string name="asr_import_none">所选文件与当前模型的文件名不匹配（日语需要 encoder / decoder / joiner / tokens，韩语还要多一个 bpe.model；可多选一起导入）</string>
+    <string name="asr_import_none">文件不完整或与%1$s模型不匹配。请检查文件名和词表所属的语言。</string>
     <string name="asr_running">识别中… 已处理 %1$d / %2$d 秒\n（识别耗时较长，点「取消」可中止）</string>
     <string name="asr_done">歌词已生成：%1$s\n重新扫描音乐库后即可显示</string>
     <string name="asr_done_internal">歌词已保存到应用内（%1$s）\n想保存到音乐文件夹：设置 → 更换文件夹 重新选一次同一文件夹（这次会授予写入权限），已识别好的歌词会自动搬过去</string>
@@ -380,17 +386,9 @@
     <string name="asr_preview_lines">已识别 %1$d 行</string>
     <string name="asr_cancel_short">取消</string>
     <string name="asr_status_running">识别中 · %1$d/%2$d 秒 · 已出 %3$d 行\n生成完会自动保存，无需等待，可边听边看</string>
-    <string name="asr_model_url">模型来源（可分享）：https://hf-mirror.com/DeL-TaiseiOzaki/sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01</string>
-    <string name="asr_model_url_raw" translatable="false">https://hf-mirror.com/DeL-TaiseiOzaki/sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01</string>
-    <!--
-      下载卡住时的手动方案（3.0）。
-      弱志反馈：「下载界面要加『卡在 3/4 可去模型网站手动下载 tokens.txt 手动导入』引导」。
-      根因：tokens.txt 是镜像站上的非 LFS 小文件，实测偶发拉不动 → 进度永远停在第 4/4 个文件的 0%。
-      之前「手动导入」只存在于「模型未就绪」对话框，下载中卡住的用户看不到出路，故补上。
-    -->
     <string name="asr_stuck_btn">卡住了？手动下载</string>
     <string name="asr_stuck_title">下载卡住时的手动方案</string>
-    <string name="asr_stuck_msg">有时镜像站对 tokens.txt（文件清单里体积最小的那个）响应很慢，进度会一直停在 0%。这时手动补上它即可：\n\n1. 点「打开模型网站」\n2. 在页面的文件列表里找到并下载 tokens.txt\n3. 回到「歌词识别」→「手动导入模型文件」，选中刚下载的 tokens.txt\n\n清单里缺哪个就补哪个，不必全部重下（导入按文件名匹配）。</string>
+    <string name="asr_stuck_msg">请从下方网站下载与%1$s模型配套的文件。不同语言的 tokens.txt 不能混用，无需下载 .gitattributes。\n\n待补齐或修复\n%2$s\n\n回到「歌词识别」的语言菜单，选择「手动导入模型文件」，可多选。</string>
     <string name="asr_stuck_open">打开模型网站</string>
     <string name="asr_stuck_copy">复制链接</string>
     <string name="asr_stuck_copied">模型网站链接已复制</string>
@@ -568,6 +566,8 @@
     <string name="empty_guide_add">手动选择文件夹</string>
     <string name="empty_guide_discover">还没有音乐，去「音乐库」扫描一下文件夹</string>
     <!-- 3.0.5：封面显示方式（粉丝反馈大封面只显示中间一小块） -->
+    <string name="folder_cover_label">文件夹自动封面</string>
+    <string name="folder_cover_hint">把 cover.jpg 或 封面.png 放在歌曲所在文件夹，扫描时会优先选用。也识别表紙、RJ 编号主图等，同档按文件名挑选。\n本层没图时，依次尝试一级图片目录（如 画像、Images）、上级目录和首曲封面。歌曲仍优先显示单曲手动图和内嵌图。\n长按文件夹可设置封面，手动图优先，清除后恢复自动选择。换图后点「重新扫描」→「快速扫描」。卸载重装后需重新授权并扫描，手动图需重新设置。</string>
     <string name="cover_fit_label">封面显示方式</string>
     <string name="cover_fit_crop">裁满</string>
     <string name="cover_fit_full">完整</string>
@@ -589,7 +589,7 @@
     <string name="settings_group_library_title">媒体库</string>
     <string name="settings_group_library_desc">扫描文件夹、歌名来源、列表布局、封面显示</string>
     <string name="settings_group_lyrics_title">歌词显示</string>
-    <string name="settings_group_lyrics_desc">歌词字号与字体、自动翻译、状态栏歌词</string>
+    <string name="settings_group_lyrics_desc">关联歌词或字幕、字号与字体、自动翻译、状态栏歌词</string>
     <string name="settings_group_desktop_title">桌面歌词</string>
     <string name="settings_group_desktop_desc">悬浮在桌面上的歌词：字号、透明度、颜色、位置</string>
     <string name="settings_group_playback_title">播放控制</string>

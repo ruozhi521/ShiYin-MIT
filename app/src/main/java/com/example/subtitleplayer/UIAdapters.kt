@@ -1,5 +1,6 @@
 package com.example.subtitleplayer
 
+import android.net.Uri
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -78,10 +79,20 @@ class DiscoverAdapter(
     }
 }
 
+/** 拖动会改变位置，重扫后同一位置也可能换图，只接受最后一次绑定的结果。 */
+internal fun ImageView.bindPlaylistCover(playlist: Playlist?, automatic: Uri?, size: Int) {
+    val request = Any()
+    tag = request
+    CoverLoader.loadPlaylistCover(context, playlist, automatic, size) { bmp ->
+        if (bmp != null && tag === request) setImageBitmap(bmp)
+    }
+}
+
 /** 音乐库歌单网格卡片：封面 + 名称 + 歌曲数。支持自定义封面与长按。 */
 class PlaylistGridAdapter(
     private val onClick: (Int) -> Unit,
-    private val onLongClick: (Int) -> Unit
+    private val onLongClick: (Int) -> Unit,
+    private val folderGrid: Boolean = true
 ) : RecyclerView.Adapter<PlaylistGridAdapter.Holder>() {
 
     private var items: List<Playlist> = emptyList()
@@ -227,24 +238,19 @@ class PlaylistGridAdapter(
         val ctx = holder.itemView.context
         holder.cover.setBackground(PlaylistGradient.drawableFor(ctx, playlist.name))
         holder.cover.setImageDrawable(null)
-        val song = playlist.songs.firstOrNull()
-        val custom = CoverManager.playlistCover(ctx, playlist.name)
-        if (custom != null) {
-            CoverLoader.loadFile(ctx, custom, "pl:" + playlist.name, 200) { bmp ->
-                if (bmp != null && holder.bindingAdapterPosition == position) {
-                    holder.cover.setImageBitmap(bmp)
-                }
-            }
-        } else if (song != null) {
-            CoverLoader.load(ctx, song.uri, 200, folder = song.folder, songSize = song.size) { bmp ->
-                if (bmp != null && holder.bindingAdapterPosition == position) {
-                    holder.cover.setImageBitmap(bmp)
-                }
-            }
+        // 自建歌单和「全部歌曲」不能借用同名文件夹的自动封面。
+        val automatic = if (folderGrid && playlist.songs.firstOrNull()?.folder == playlist.name) {
+            CoverLoader.folderCoverOf(playlist.name)
+        } else null
+        holder.cover.bindPlaylistCover(playlist, automatic, 200)
+        // notifyItemMoved 不会重新绑定沿途卡片，点击时取当前下标。
+        holder.itemView.setOnClickListener {
+            val pos = holder.bindingAdapterPosition
+            if (pos != RecyclerView.NO_POSITION) onClick(pos)
         }
-        holder.itemView.setOnClickListener { onClick(position) }
         holder.itemView.setOnLongClickListener {
-            onLongClick(position)
+            val pos = holder.bindingAdapterPosition
+            if (pos != RecyclerView.NO_POSITION) onLongClick(pos)
             true
         }
         // 拖拽把手（3.0）：按住它才拖，长按卡片仍走「设置封面」菜单——两个手势各走各的。

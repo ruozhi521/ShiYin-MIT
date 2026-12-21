@@ -77,7 +77,9 @@ object SubtitleParser {
      * 自动判断格式：包含 WEBVTT 头或 VTT 时间行 -> VTT，否则按 LRC 解析；
      * 若完全无时间戳（如纯文本 .txt 歌词），按行拆分并以固定间隔展示。
      */
-    fun parse(text: String): List<SubtitleLine> {
+    fun parse(text: String): List<SubtitleLine> = parse(text, allowPlainText = true)
+
+    internal fun parse(text: String, allowPlainText: Boolean): List<SubtitleLine> {
         // 3.1.1：先把包着时间戳的全角方括号转成半角，再判格式。
         // 放在这里（而不是 parseLrc 内）是因为 [detectKind] 也要看同一份文本 ——
         // 只在解析器里转，格式判定仍会认不出全角写法，等于没修。
@@ -88,7 +90,7 @@ object SubtitleParser {
             Kind.VTT -> parseVtt(normalized)
             Kind.LRC -> parseLrc(normalized)
         }
-        if (parsed.isEmpty()) {
+        if (parsed.isEmpty() && allowPlainText) {
             return parsePlainText(normalized)
         }
         return parsed.sortedBy { it.startMs }

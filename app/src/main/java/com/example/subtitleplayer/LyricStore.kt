@@ -14,6 +14,10 @@ internal class LyricStore(
     private val song: Song? = null
 ) {
     private val resolver = context.contentResolver
+    private val manual = ManualLyrics(context)
+    private fun checkUnlinked() {
+        check(manual.get(audio) == null) { "手动关联期间仅可另存副本，请先解除关联" }
+    }
     private val audioId = runCatching { Docs.getDocumentId(audio) }.getOrNull()
     private val rawName = (audioId ?: audio.lastPathSegment.orEmpty()).substringAfterLast('/')
     val files by lazy {
@@ -83,13 +87,14 @@ internal class LyricStore(
             android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         val writable = !dir.shared && (child.flags and Document.FLAG_SUPPORTS_WRITE) != 0 &&
             grant == android.content.pm.PackageManager.PERMISSION_GRANTED &&
-            child.name.endsWith(".lrc", true) && files.matchesSubtitle(child.name)
+            child.name.endsWith(".lrc", true) && files.matchesSubtitle(child.name) && !manual.protects(uri)
         return Source(uri, child.name, read(uri), writable)
     }
 
     private fun local() = Source(null, "识别歌词", read(null), true)
 
     fun source(label: String?, ref: LyricRef?): Source? {
+        if (manual.get(audio) != null || label?.startsWith(ManualLyrics.PREFIX) == true) return null
         if (label == "识别歌词") return local()
         if (label == null || !label.endsWith(".lrc", true)) return null
         val dir = folder() ?: return null
@@ -115,6 +120,7 @@ internal class LyricStore(
     }
 
     fun replace(source: Source, next: ByteArray): Unit = synchronized(LyricFiles.lock) {
+        checkUnlinked()
         check(source.writable) { "歌词只读或同名音频共用，请另存新稿" }
         val uri = source.uri
         if (uri != null) {
@@ -136,6 +142,7 @@ internal class LyricStore(
     private fun matches(dir: Folder) = dir.children.filter { files.matchesSubtitle(it.name) }
 
     fun plan(ref: LyricRef?): Plan {
+        manual.get(audio)?.let { return Plan(null, ManualLyrics.PREFIX + it.displayName) }
         val dir = folder()
         val hits = dir?.let { matches(it) }.orEmpty()
         if (ref != null || hits.isNotEmpty()) {
@@ -178,6 +185,7 @@ internal class LyricStore(
     data class Saved(val description: String, val external: Boolean)
 
     fun publish(bytes: ByteArray): Saved = synchronized(LyricFiles.lock) {
+        checkUnlinked()
         check(bytes.isNotEmpty() && !files.current.exists()) { "已有歌词，请从草稿恢复" }
         val dir = folder()
         check(dir == null || matches(dir).isEmpty()) { "同目录已有歌词，请从草稿恢复" }
@@ -204,7 +212,7 @@ internal class LyricStore(
     }
 
     fun flush(): Boolean = synchronized(LyricFiles.lock) {
-        if (!files.current.isFile) return@synchronized false
+        if (!files.current.isFile || manual.get(audio) != null) return@synchronized false
         val dir = folder() ?: return@synchronized false
         if (dir.shared || matches(dir).isNotEmpty()) return@synchronized false
         val bytes = files.current.readBytes()

@@ -116,6 +116,60 @@ class HybridScanTest {
         }.scan(tree)
     }
 
+    // 只改动格式 1 的基准时间，重算校验和，模拟升级时或长期未使用后的真实索引。
+    private fun ageSnapshot(file: File, days: Int) {
+        val bytes = file.readBytes()
+        val data = java.nio.ByteBuffer.wrap(bytes)
+        data.int
+        val headerEnd = 6 + (data.short.toInt() and 0xffff)
+        data.putLong(headerEnd, System.currentTimeMillis() - days * 86_400_000L)
+        val crc = java.util.zip.CRC32()
+        crc.update(bytes, 0, bytes.size - 8)
+        data.putLong(bytes.size - 8, crc.value)
+        file.writeBytes(bytes)
+    }
+
+    @Test fun migrateOldCacheAndKeepIndexAfterMonthsAndCacheEviction() {
+        repeat(64) { dir("Album$it", "track.mp3") }
+        val original = scan()
+        val file = File(ctx.noBackupFilesDir, "saf-directories.bin")
+        val legacy = File(ctx.cacheDir, file.name)
+        file.copyTo(legacy, overwrite = true)
+        assertTrue(file.delete())
+        ageSnapshot(legacy, 30)
+        assertEquals(original, scan())
+        assertTrue(saf.size <= 4)
+        assertTrue(file.exists())
+        assertFalse(legacy.exists())
+        ageSnapshot(file, 365)
+        dir("New", "new.mp3")
+        assertEquals(65, scan().allSongs.size)
+        assertTrue(saf.size <= 6)
+        assertTrue("$root/New" in saf)
+        val visited = mutableSetOf<String>()
+        repeat(32) { scan(); visited.addAll(saf) }
+        assertEquals(dirs.keys, visited)
+    }
+
+    @Test fun cancelledUpgradeKeepsLegacyAndClearingLibraryRemovesBoth() {
+        dir("A", "track.mp3")
+        scan()
+        val file = File(ctx.noBackupFilesDir, "saf-directories.bin")
+        val legacy = File(ctx.cacheDir, file.name)
+        file.copyTo(legacy, overwrite = true)
+        assertTrue(file.delete())
+        val before = legacy.readBytes()
+        partial = true
+        assertThrows(LibraryScanner.IncompleteDirectory::class.java) { scan() }
+        assertArrayEquals(before, legacy.readBytes())
+        assertFalse(file.exists())
+        file.writeBytes(before)
+        LibraryCache.clearAsync(ctx)
+        LibraryCache.loadTags(ctx)
+        assertFalse(file.exists())
+        assertFalse(legacy.exists())
+    }
+
     @Test fun coldWarmAndOneAlbumOn2345TracksIn1174Folders() {
         repeat(1173) { i ->
             if (i<364) dir("Album$i",*(0 until (if(i<161)7 else 6)).map {"Track$it.mp3"}.toTypedArray())
@@ -219,7 +273,7 @@ class HybridScanTest {
         dir("A","a.mp3")
         dir("B","b.mp3")
         scan()
-        val f=File(ctx.cacheDir,"saf-directories.bin")
+        val f=File(ctx.noBackupFilesDir,"saf-directories.bin")
         val previous=f.readBytes()
         partial=true
         assertThrows(LibraryScanner.IncompleteDirectory::class.java){scan()}
@@ -395,7 +449,7 @@ class HybridScanTest {
     @Test fun removingAWholeTreeClearsTheSnapshotAndDoesNotReviveIt() {
         dir("A","a.mp3")
         scan()
-        val file=File(ctx.cacheDir,"saf-directories.bin")
+        val file=File(ctx.noBackupFilesDir,"saf-directories.bin")
         assertTrue(file.exists())
         LibraryCache.clearAsync(ctx)
         LibraryCache.loadTags(ctx)
@@ -436,7 +490,7 @@ class HybridScanTest {
     @Test fun interruptedResultNeverReplacesPreviousIndex() {
         dir("A","first.mp3")
         scan()
-        val file=File(ctx.cacheDir,"saf-directories.bin")
+        val file=File(ctx.noBackupFilesDir,"saf-directories.bin")
         val before=file.readBytes()
         dir("B","added.mp3")
         var current=true

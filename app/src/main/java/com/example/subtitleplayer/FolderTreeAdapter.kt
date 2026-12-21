@@ -91,6 +91,7 @@ class FolderTreeAdapter(
      */
     fun move(from: Int, to: Int): List<TreeNode> {
         if (from !in nodes.indices || to !in nodes.indices) return nodes
+        if (canDragItem?.invoke(from) == false || canDragItem?.invoke(to) == false) return nodes
         val list = nodes.toMutableList()
         val item = list.removeAt(from)
         list.add(to, item)
@@ -136,15 +137,8 @@ class FolderTreeAdapter(
             holder.arrow.visibility = View.VISIBLE
             holder.arrow.text = "›"
             holder.count.visibility = View.INVISIBLE
-            coverUriFor(node)?.let { imgUri ->
-                CoverLoader.loadFolderCover(holder.itemView.context, imgUri, 120) { bmp ->
-                    if (bmp != null && holder.bindingAdapterPosition == position) {
-                        holder.cover.setImageBitmap(bmp)
-                    }
-                }
-            }
         } else {
-            // 歌单：封面（自定义/首曲）+ 歌曲数
+            // 歌单：封面 + 歌曲数
             holder.arrow.visibility = View.INVISIBLE
             holder.count.visibility = View.VISIBLE
             holder.count.text = holder.itemView.context
@@ -154,27 +148,8 @@ class FolderTreeAdapter(
                 PlaylistGradient.drawableFor(holder.itemView.context, node.name)
             )
             holder.cover.setImageResource(R.drawable.ic_music_tinted)
-            val pl = node.playlist
-            if (pl != null) {
-                val custom = CoverManager.playlistCover(holder.itemView.context, pl.name)
-                if (custom != null) {
-                    CoverLoader.loadFile(holder.itemView.context, custom, "pl:" + pl.name, 120) { bmp ->
-                        if (bmp != null && holder.bindingAdapterPosition == position) {
-                            holder.cover.setImageBitmap(bmp)
-                        }
-                    }
-                } else {
-                    val song = pl.songs.firstOrNull()
-                    if (song != null) {
-                        CoverLoader.load(holder.itemView.context, song.uri, 120, folder = song.folder, songSize = song.size) { bmp ->
-                            if (bmp != null && holder.bindingAdapterPosition == position) {
-                                holder.cover.setImageBitmap(bmp)
-                            }
-                        }
-                    }
-                }
-            }
         }
+        holder.cover.bindPlaylistCover(node.playlist, coverUriFor(node), 120)
 
         // 拖拽把手（3.0.6）：只有可排序时显示；按住它才拖，长按行仍归菜单
         val showHandle = dragHandleVisible && (canDragItem?.invoke(position) ?: true)

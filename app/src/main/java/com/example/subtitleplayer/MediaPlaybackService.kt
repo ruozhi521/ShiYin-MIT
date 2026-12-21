@@ -173,6 +173,9 @@ class MediaPlaybackService : Service() {
     private var lyricMap: Map<String, LyricRef> = emptyMap()
     private var lyricLines: List<SubtitleLine> = emptyList()
     private var lyricName: String? = null
+    private val manualChanged = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        currentSong()?.takeIf { it.uri.toString() == key }?.let { requestLyrics(it) }
+    }
     private val lyricWorker = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "song-lyrics").apply { isDaemon = true }
     }
@@ -329,6 +332,7 @@ class MediaPlaybackService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        ManualLyrics(this).prefs.registerOnSharedPreferenceChangeListener(manualChanged)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         createChannel()
         initMediaSession()
@@ -446,6 +450,7 @@ class MediaPlaybackService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
+        ManualLyrics(this).prefs.unregisterOnSharedPreferenceChangeListener(manualChanged)
         ++lyricTicket
         lyricWorker.shutdownNow()
         lyriconBridge.destroy()
@@ -1455,7 +1460,8 @@ class MediaPlaybackService : Service() {
                     return@post
                 }
                 loadingLyrics = false
-                if (keepOnMiss && lines.isEmpty() && lyricLines.isNotEmpty()) return@post
+                if (keepOnMiss && lines.isEmpty() && lyricLines.isNotEmpty() &&
+                    lyricName?.startsWith(ManualLyrics.PREFIX) != true) return@post
                 lyricLines = lines
                 lyricName = source?.second
                 lyricPage = page

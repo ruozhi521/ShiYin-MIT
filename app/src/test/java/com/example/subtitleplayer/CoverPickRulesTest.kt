@@ -92,6 +92,22 @@ class CoverPickRulesTest {
     }
 
     @Test
+    fun `作品号样图和封底不挤掉主图`() {
+        val main = "RJ01234567_img_main.jpg"
+        val names = listOf("RJ01234567_001.png", "RJ01234567_img_smp1.jpg",
+            "cover_back.jpg", "裏表紙.jpg", "封面_预览.jpg", main)
+        assertEquals(main, CoverPickRules.pickBest(names))
+        assertEquals(main, CoverPickRules.pickBest(names.reversed()))
+        assertEquals("folder.png", CoverPickRules.pickBest(listOf("back_cover.jpg", "folder.png")))
+    }
+
+    @Test
+    fun `仅大小写不同仍与枚举顺序无关`() {
+        val names = listOf("cover.jpg", "Cover.JPG")
+        assertEquals(CoverPickRules.pickBest(names), CoverPickRules.pickBest(names.reversed()))
+    }
+
+    @Test
     fun `空列表返回null`() {
         assertEquals(null, CoverPickRules.pickBest(emptyList()))
     }

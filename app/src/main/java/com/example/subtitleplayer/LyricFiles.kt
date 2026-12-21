@@ -66,7 +66,7 @@ internal class LyricFiles(private val root: File, val uri: String, val audioName
     }
 
     companion object {
-        private val subtitleExtensions = setOf("lrc", "vtt", "srt", "txt")
+        val subtitleExtensions = setOf("lrc", "vtt", "srt", "txt")
         val lock = Any()
 
         fun atomicWrite(file: File, bytes: ByteArray) {

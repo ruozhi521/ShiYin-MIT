@@ -66,12 +66,10 @@ class MainActivity : AppCompatActivity() {
     private val navTabs = LinkedHashMap<String, android.widget.TextView>()
     private var hasSong = false
 
-    /**
-     * 当前播放队列的来源页（2.11）：从哪个列表页发起的播放就记住哪个页，
-     * 歌词页/播放页按返回键时先回该页（音轨界面），不再直接跳回主页。
-     * null 表示队列不来自可展示的列表页（如后台恢复的全库队列）→ 返回走原逻辑。
-     */
+    // 从迷你条进入时，正在浏览的页面可能与队列来源不同。
+    private var playerReturnPage: Page? = null
     private var queueSourcePage: Page? = null
+    private lateinit var pageSlide: PlayerPageSlide
 
     // ---- 迷你播放条 ----
     private lateinit var miniPlayer: View
@@ -154,6 +152,7 @@ class MainActivity : AppCompatActivity() {
      * 只在翻转时重刷适配器配色，避免每次刷新背景都全量 notifyDataSetChanged。
      */
     private var lastCoverTextState = false
+    private lateinit var playerBars: PlayerSystemBars
     /** 用户手动滑动歌词页的时间（4 秒冷却期内不自动回位）。 */
     private var lastLyricUserScroll = 0L
     /** 播放页沉浸模式。 */
@@ -689,7 +688,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             AccentDialogBuilder(this)
                 .setTitle("允许读取系统音频索引？")
-                .setMessage("只整理已授权的目录。首次建立索引，之后优先查有变化的目录。若改动未被发现，可用快速扫描核对全部目录。拒绝授权仍可用 SAF 扫描。")
+                .setMessage("只整理已授权的目录。首次建立索引，之后长期保留，优先查有变化的目录并分批轮查。若改动未被发现，可用快速扫描核对全部目录。拒绝授权仍可用 SAF 扫描。")
                 .setPositiveButton("继续") { _, _ -> hybridPermission.launch(perm) }
                 .setNegativeButton(R.string.cancel, null)
                 .show()
@@ -782,8 +781,6 @@ class MainActivity : AppCompatActivity() {
     private var pendingBatchSongs: List<Song>? = null
 
     // ---- 歌词识别（1.33.1 实验）----
-    @Volatile
-    private var asrCancelled = false
     @Volatile private var generationCancelled = false
     /** 本地翻译模型下载的取消标志（3.0）。取消后已下好的文件保留，下次接着下。 */
     @Volatile
@@ -804,13 +801,19 @@ class MainActivity : AppCompatActivity() {
     private val asrModelPicker =
         registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
             if (!uris.isNullOrEmpty()) {
-                val n = SpeechRecManager.importModelFiles(this, uris)
-                PlaybackLog.log("asr manual import: $n files")
-                toast(
-                    if (n > 0) getString(R.string.asr_import_done, n)
-                    else getString(R.string.asr_import_none)
-                )
-                if (n > 0 && SpeechRecManager.isModelReady(this)) showAsrDialog()
+                val spec = SpeechRecManager.currentSpec(this)
+                val dialog = AccentDialogBuilder(this).setTitle(R.string.asr_import_model)
+                    .setMessage("正在校验并导入${spec.displayName}模型…").setCancelable(false).show()
+                Thread {
+                    val n = SpeechRecManager.importModelFiles(applicationContext, uris, spec)
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        dialog.dismiss()
+                        toast(if (n > 0) getString(R.string.asr_import_done, n)
+                              else getString(R.string.asr_import_none, spec.displayName))
+                        showAsrDialog()
+                    }
+                }.start()
             }
         }
     /**
@@ -868,6 +871,7 @@ class MainActivity : AppCompatActivity() {
                 ) != null
             }
             if (ok) {
+                CoverLoader.invalidate(t.removePrefix("song:"))
                 toast(getString(R.string.cover_saved))
                 refreshLibGrid()
                 refreshCdCover()
@@ -879,7 +883,7 @@ class MainActivity : AppCompatActivity() {
         }
 
     /**
-     * 背景图选择（复制到内部存储）。
+     * 背景图选择（确认裁剪后才替换内部副本）。
      *
      * 3.0.7：与 [coverPicker] 同因改用 OpenDocument —— GetContent 在 Android 13+
      * 会被系统换成 PhotoPicker，小米澎湃下还可能被拦成「安全访问」。
@@ -888,18 +892,38 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri == null) return@registerForActivityResult
-            if (BgManager.setBg(this, uri)) {
-                applyPageBackground()
-                // 封面背景开启时提示优先级，否则用户会以为背景图没生效
-                toast(
-                    getString(
-                        if (coverBgEnabled()) R.string.bg_saved_cover_bg_on else R.string.bg_saved
-                    )
-                )
-            } else {
-                toast(getString(R.string.bg_failed))
-            }
+        showBgCropDialog(this, AccentDialogBuilder(this), uri, findViewById(R.id.pageContainer)) {
+            applyPageBackground()
+            // 封面背景开启时提示优先级，否则用户会以为背景图没生效
+            toast(getString(if (coverBgEnabled()) R.string.bg_saved_cover_bg_on else R.string.bg_saved))
         }
+    }
+
+    private var pendingLyricAudio: String? = null
+    @Volatile private var lyricLinkBusy = false
+    private val lyricPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val target = pendingLyricAudio
+        pendingLyricAudio = null
+        if (uri == null || target == null) return@registerForActivityResult
+        val audio = Uri.parse(target)
+        val manual = ManualLyrics(this)
+        val previous = manual.get(audio)
+        lyricLinkBusy = true
+        lyricTask({
+            try { manual.link(audio, uri) } finally { lyricLinkBusy = false }
+        }) { name ->
+            // 重选同一文档不会触发偏好监听，也要重试上次失效的文件。
+            if (previous == LyricRef(name, uri) && playbackService?.currentSongSafe()?.uri == audio) {
+                playbackService?.reloadCurrentLyric()
+            }
+            toast("已关联 $name")
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("pendingLyricAudio", pendingLyricAudio)
+        super.onSaveInstanceState(outState)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // 3.1 启动耗时打点（只记毫秒数，不记歌名 —— 便于用户反馈「慢在哪一步」）
@@ -939,6 +963,7 @@ class MainActivity : AppCompatActivity() {
         // 在 Activity 创建前应用保存的深色模式（进程级设置，不调用会回系统默认导致深色失效）
         applyDarkMode(prefs.getBoolean(KEY_DARK, false))
         super.onCreate(savedInstanceState)
+        pendingLyricAudio = savedInstanceState?.getString("pendingLyricAudio")
         stage("pre-super")
         setContentView(R.layout.activity_main)
         stage("inflate")
@@ -985,6 +1010,8 @@ class MainActivity : AppCompatActivity() {
         viewSearch = findViewById(R.id.pageSearch)
         viewPlayer = findViewById(R.id.pagePlayer)
         viewLyrics = findViewById(R.id.pageLyrics)
+        playerBars = PlayerSystemBars(window, findViewById(R.id.pageContainer), viewPlayer, viewLyrics)
+        syncPlayerBars()
         txtAsrStatus = findViewById(R.id.txtAsrStatus)
         btnAsrCancel = findViewById(R.id.btnAsrCancel)
         btnAsrCancel.setOnClickListener {
@@ -1000,7 +1027,6 @@ class MainActivity : AppCompatActivity() {
                 txtAsrStatus.text = getString(R.string.trans_cancelling)
                 return@setOnClickListener
             }
-            asrCancelled = true
         }
         asrStatusRowVisible(false)
         playerHeader = findViewById(R.id.playerHeader)
@@ -1121,8 +1147,23 @@ class MainActivity : AppCompatActivity() {
                 playbackService?.seekTo(sb.progress)
             }
         })
-        (viewPlayer as SwipeFrameLayout).onHorizontalSwipe = { dir, downY -> handleSwipe(dir, downY) }
-        (viewLyrics as SwipeFrameLayout).onHorizontalSwipe = { dir, downY -> handleSwipe(dir, downY) }
+        pageSlide = PlayerPageSlide(viewPlayer, viewLyrics)
+        (viewPlayer as SwipeFrameLayout).apply {
+            isCurrentPage = { page == Page.PLAYER }
+            allowSwipeAt = { y -> y < seekBar.top - dp(24f) }
+            onDrag = pageSlide::drag
+            onRelease = { commit ->
+                if (commit) showPage(Page.LYRICS) else pageSlide.settle(toLyrics = false)
+            }
+        }
+        (viewLyrics as SwipeFrameLayout).apply {
+            isCurrentPage = { page == Page.LYRICS }
+            swipeLeft = false
+            onDrag = pageSlide::drag
+            onRelease = { commit ->
+                if (commit) showPage(Page.PLAYER) else pageSlide.settle(toLyrics = true)
+            }
+        }
         // 播放页上下滑切歌（1.33）：上滑下一首、下滑上一首（歌词页不启用），带过渡动画
         (viewPlayer as SwipeFrameLayout).onVerticalSwipe = { dir ->
             // 3.0.2：设置里可关掉「上下滑动切歌」—— 粉丝反馈很容易误触切到下一首
@@ -1180,15 +1221,16 @@ class MainActivity : AppCompatActivity() {
                 imgCd.layoutParams = params
             }
         }
-        imgCd.setOnLongClickListener {
+        txtPlayerTitle.setOnLongClickListener {
             playbackService?.currentSongSafe()?.let { showSongMenu(it) }
             true
         }
-        // 3.1.1：点封面看大图。粉丝：「还有封面能点击放大吗，太小了看不清」
-        // 沉浸态下先退出沉浸（保持「任何点击都先恢复界面」的既有习惯），
-        // 否则再点一次才放大；非沉浸态直接开大图。
+        imgCd.setOnLongClickListener {
+            showCoverZoom()
+            true
+        }
         imgCd.setOnClickListener {
-            if (playerImmersed) exitImmersion() else showCoverZoom()
+            if (playerImmersed) exitImmersion() else scheduleImmersion()
         }
         // 播放页任意点击：沉浸时恢复，平时重置沉浸计时
         viewPlayer.setOnClickListener {
@@ -1203,13 +1245,12 @@ class MainActivity : AppCompatActivity() {
         btnTranslate = findViewById(R.id.btnTranslate)
         txtLyricsTitle = findViewById(R.id.txtLyricsTitle)
         findViewById<TextView>(R.id.lyricOrigin).setOnClickListener {
-            val song = lastSong ?: return@setOnClickListener
-            showLyricRecovery(song)
+            showLyricLinks()
         }
         lyricsEmpty = findViewById(R.id.lyricsEmpty)
 
         // ---- 发现页 ----
-        // 2.16：主推荐（第一首）直接读 discoverSongs[0]；下方两列网格装 drop(1)。
+        // 主推荐占第 0 项，下面的列表从第 1 项开始。
         discoverAdapter = DiscoverAdapter { pos ->
             val idx = pos + 1
             if (discoverSongs.isNotEmpty() && idx in discoverSongs.indices) {
@@ -1220,9 +1261,28 @@ class MainActivity : AppCompatActivity() {
         // 不是方格；此前用 GridLayoutManager(this, 2) 与预览图不符。
         recyclerDiscover.layoutManager = LinearLayoutManager(this)
         recyclerDiscover.adapter = discoverAdapter
+        // 最多七条次推荐，与主卡共用一个滚动区。按实际偏移缩放，不改测量高度。
+        val scroll = findViewById<View>(R.id.discoverScroll)
+        val primary = findViewById<View>(R.id.discoverPrimary)
+        val frame = findViewById<View>(R.id.discoverCoverFrame)
+        scroll.setOnScrollChangeListener { _, _, y, _, _ ->
+            if (frame.height > 0) {
+                val scale = (1f - (y - primary.top).toFloat() / frame.height).coerceIn(0.35f, 1f)
+                frame.pivotX = frame.width / 2f
+                frame.pivotY = frame.height.toFloat()
+                frame.scaleX = scale
+                frame.scaleY = scale
+            }
+        }
         findViewById<Button>(R.id.btnRefreshDiscover).setOnClickListener { loadDiscover() }
 
         // ---- 音乐库页：歌单展示（默认网格大图标，设置里可切树形目录）----
+        // 3.0.5：空库时的首次引导（音乐库页那块空白区域）
+        findViewById<Button>(R.id.btnEmptyScan).setOnClickListener { startScanAll() }
+        findViewById<Button>(R.id.btnEmptyAddFolder).setOnClickListener {
+            treePicker.launch(null)
+        }
+
         updatePlaylistSortButtons()
         findViewById<TextView>(R.id.btnPlaylistSort).setOnClickListener {
             showPlaylistSortDialog()
@@ -1235,7 +1295,7 @@ class MainActivity : AppCompatActivity() {
             // 重算会让「显示时的排序」与「点击时的排序」成为两次独立计算 ——
             // 拼音转写器后台预热刚完成时两次结果不同，于是点 A 打开 B（刷新即恢复）。
             { pos -> gridAdapter.itemAt(pos)?.let { openPlaylist(it) } },
-            { pos -> gridAdapter.itemAt(pos)?.let { showPlaylistCoverMenu(it.name) } }
+            { pos -> gridAdapter.itemAt(pos)?.let { showPlaylistCoverMenu(it.name, virtual = pos == 0) } }
         )
         // 3.0：按住卡片左上角的≡把手才开始拖拽（长按留给「设置封面」菜单，两个手势不抢）
         gridAdapter.onStartDrag = { holder -> playlistGridTouchHelper.startDrag(holder) }
@@ -1338,6 +1398,7 @@ class MainActivity : AppCompatActivity() {
 
         // ---- 歌单列表页（2.14）----
         playlistsPageAdapter = PlaylistGridAdapter(
+            folderGrid = false,
             onClick = { pos ->
                 val item = playlistsPageItems.getOrNull(pos) ?: return@PlaylistGridAdapter
                 // 第一项「收藏」走原有收藏页；其余是自建歌单，进歌单详情
@@ -1371,12 +1432,11 @@ class MainActivity : AppCompatActivity() {
         // ---- 底部导航 ----
 
         // ---- 播放页控制 ----
-        // 2.15：与系统返回键保持一致（原本直接回主导航页，跳过了队列来源列表 ——
-        // 粉丝反馈的「返回偏向返回主界面，而不是返回上一级」）
+        // 与系统返回键共用进入播放页前的浏览位置。
         findViewById<Button>(R.id.btnBackSongs).setOnClickListener { backFromPlayerPage() }
-        findViewById<Button>(R.id.btnLyrics).setOnClickListener { showPage(Page.LYRICS, 1) }
+        findViewById<Button>(R.id.btnLyrics).setOnClickListener { showPage(Page.LYRICS) }
         playerToolView(TOOL_QUEUE)?.setOnClickListener { showQueueDialog() }
-        playerToolView(TOOL_LYRICS)?.setOnClickListener { showPage(Page.LYRICS, 1) }
+        playerToolView(TOOL_LYRICS)?.setOnClickListener { showPage(Page.LYRICS) }
         // 3.0.3：左右声道反转（显隐由「设置 → 主题 → 播放页工具」控制）
         playerToolView(TOOL_CHANNEL_FLIP)?.setOnClickListener {
             playbackService?.toggleChannelFlipSafe()
@@ -1407,7 +1467,7 @@ class MainActivity : AppCompatActivity() {
             )
         }
         updatePlayModeButton(playbackService?.getPlayMode() ?: 0)
-        // 歌词页返回按钮（2.11）：与系统返回键一致——队列来自歌单时直接回音轨界面
+        // 歌词页与系统返回键共用逐级 / 直跳设置。
         findViewById<Button>(R.id.btnBackLyrics).setOnClickListener { backFromLyricsPage() }
         findViewById<Button>(R.id.btnGenLyric).setOnClickListener {
             // 为当前播放的歌生成歌词（需已下载识别模型；自动检测台本提升准确率）
@@ -1594,6 +1654,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         updateQueueDialog?.invoke(null)
         translationManager.close()
+        if (::pageSlide.isInitialized) pageSlide.reset()
         super.onDestroy()
         cancelImmersion()
         // 3.1：玻璃刷新循环持有 Handler，不放会一直重绘并泄漏 Activity
@@ -1605,7 +1666,7 @@ class MainActivity : AppCompatActivity() {
     // ---------- 页面与导航 ----------
 
     // ---------- 导航（用户自定义：增删/排序/默认页） ----------
-    private fun selectModule(module: String) {
+    private fun highlightModule(module: String) {
         currentModule = module
         val accent = ThemeManager.accent(this)
         navTabs.forEach { (m, v) ->
@@ -1615,6 +1676,10 @@ class MainActivity : AppCompatActivity() {
                 if (m == module) accent else getColor(R.color.text_hint)
             )
         }
+    }
+
+    private fun selectModule(module: String) {
+        highlightModule(module)
         when (module) {
             MODULE_DISCOVER -> showPage(Page.DISCOVER)
             MODULE_LIBRARY -> { showPage(Page.LIBRARY); showSegment(true) }
@@ -1836,7 +1901,6 @@ class MainActivity : AppCompatActivity() {
         discoverAdapter.notifyDataSetChanged()
         refreshLibGrid()
         artistAdapter.notifyDataSetChanged()
-        searchAdapter.notifyDataSetChanged()
     }
 
     /** 递归遍历：Button 的文字、勾选框 / 开关的选中色统一 tint 为主题色。 */
@@ -2163,7 +2227,7 @@ class MainActivity : AppCompatActivity() {
             BgManager.apply(viewLyrics, bgUri)
             // 未设置背景图时采用主题纯色，让封面而不是整屏渐变成为主视觉。
         }
-        applyLyricTextOnCover(cover != null || bgUri != null)
+        applyLyricTextOnCover(viewPlayer.background != null)
     }
 
     /** 封面背景开关（设置-主题）。 */
@@ -2205,16 +2269,10 @@ class MainActivity : AppCompatActivity() {
         for (id in listOf(R.id.btnSeekBack, R.id.btnSpeed, R.id.btnSeekForward)) {
             findViewById<TextView>(id).setTextColor(hint)
         }
-        val night = resources.configuration.uiMode and
-            android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
-            android.content.res.Configuration.UI_MODE_NIGHT_YES
-        androidx.core.view.WindowCompat.getInsetsController(window, viewPlayer).apply {
-            isAppearanceLightStatusBars = !night
-            isAppearanceLightNavigationBars = !night
-        }
         // 译者行取色在适配器里，状态变了才重刷（避免每次刷背景都全量 notify）
         if (onCover != lastCoverTextState) {
             lastCoverTextState = onCover
+            syncPlayerBars()
             applyAppearance()
         }
     }
@@ -2238,11 +2296,30 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    /**
-     * @param slide 切换动画方向：1 = 从右侧滑入（左滑翻页效果），-1 = 从左侧滑入，0 = 淡入
-     */
-    private fun showPage(p: Page, slide: Int = 0) {
+    private fun syncPlayerBars() {
+        val night = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+        playerBars.update(page, lastCoverTextState, night)
+    }
+
+    private fun showPage(p: Page) {
+        val from = page
+        val switching = (from == Page.PLAYER && p == Page.LYRICS) ||
+            (from == Page.LYRICS && p == Page.PLAYER)
+        if ((p == Page.PLAYER || p == Page.LYRICS) && BottomNavRules.shouldShow(from)) {
+            playerReturnPage = from
+        }
+        // 直接返回一级页也要同步高亮，不能重选模块（会重置音乐库分段）。
+        val module = when (p) {
+            Page.LIBRARY -> MODULE_LIBRARY
+            Page.DISCOVER -> MODULE_DISCOVER
+            Page.PLAYLISTS -> MODULE_FAVORITES
+            Page.VIDEOS -> MODULE_VIDEO
+            else -> currentModule
+        }
+        if (module != currentModule && module in navTabs) highlightModule(module)
         page = p
+        syncPlayerBars()
         // 视频页沉浸全屏：隐藏系统栏，把画面区域让给视频，收窄四周留白（1.31 优化）
         if (p == Page.VIDEO) enterVideoImmersive() else exitVideoImmersive()
         if (p == Page.LYRICS) {
@@ -2275,24 +2352,19 @@ class MainActivity : AppCompatActivity() {
             viewVideos to (p == Page.VIDEOS),
             viewVideo to (p == Page.VIDEO)
         )
-        for ((v, show) in shows) {
-            if (show && v.visibility != View.VISIBLE) {
-                if (slide > 0 || slide < 0) {
-                    v.alpha = 1f
-                    v.translationX = if (slide > 0) {
-                        resources.displayMetrics.widthPixels.toFloat()
-                    } else {
-                        -resources.displayMetrics.widthPixels.toFloat()
-                    }
-                    v.visibility = View.VISIBLE
-                    v.animate().translationX(0f).setDuration(220).start()
-                } else {
+        if (switching) {
+            pageSlide.settle(toLyrics = p == Page.LYRICS)
+        } else {
+            pageSlide.reset()
+            for ((v, show) in shows) {
+                if (show && v.visibility != View.VISIBLE) {
                     v.alpha = 0f
                     v.visibility = View.VISIBLE
                     v.animate().alpha(1f).setDuration(180).start()
+                } else if (!show && v.visibility == View.VISIBLE) {
+                    v.animate().cancel()
+                    v.visibility = View.GONE
                 }
-            } else if (!show && v.visibility == View.VISIBLE) {
-                v.visibility = View.GONE
             }
         }
         // 底部导航：视频页 / 播放页 / 歌词页都隐藏（它们各自是全屏内容）。
@@ -2395,10 +2467,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun backFromPlayer() {
-        selectModule(currentModule)
-    }
-
     /** 导航栏「视频」：列出库中全部视频文件，点按即播放（2.0）。 */
     private fun openVideoList() {
         refreshVideoList()
@@ -2470,27 +2538,6 @@ class MainActivity : AppCompatActivity() {
         }
         btn.setImageResource(icon)
         btn.contentDescription = getString(label)
-    }
-
-    // ---------- 左右滑动切换播放页/歌词页 ----------
-
-    /**
-     * 处理 SwipeFrameLayout 识别到的水平滑动。
-     * @param dir > 0 左滑；< 0 右滑
-     * @param downYLocal 按下点相对页面根布局的 Y 坐标（与 seekBar.top 同一坐标系，零换算误差）
-     */
-    private fun handleSwipe(dir: Int, downYLocal: Float) {
-        if (dir > 0) {
-            // 左滑：播放页 → 歌词页；排除底部进度条/控制区（本地坐标对比）
-            if (page == Page.PLAYER &&
-                downYLocal < seekBar.top - 24 * resources.displayMetrics.density
-            ) {
-                showPage(Page.LYRICS, 1)
-            }
-        } else {
-            // 右滑：歌词页 → 播放页
-            if (page == Page.LYRICS) showPage(Page.PLAYER, -1)
-        }
     }
 
     // ---------- 播放页上下滑切歌（1.33）----------
@@ -2570,76 +2617,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * 歌词页返回（2.11 按弱志反馈）：队列来自某个列表页时直接回该页
-     * （歌单播放 → 该歌单的音轨界面），不再先绕回播放页、再退回主页。
-     */
     /** 返回键是否为「逐级返回」模式（2.15，默认）。false = 直跳列表（2.12 旧行为）。 */
     private fun backIsStepwise(): Boolean =
         prefs.getInt(KEY_BACK_STEP, BACK_STEP_WISE) != BACK_STEP_JUMP
 
-    /**
-     * 歌词页返回（2.15 起受「返回键级数」开关控制）。
-     *
-     * - 逐级（默认）：歌词 → 播放页，再按一次才回列表。粉丝反馈「返回回退的级数有点高、
-     *   偏向返回主界面而不是上一级」，这就是他要的。
-     * - 直跳：歌词 → 队列来源列表（2.12 按 up 的建议做的行为），保留给喜欢少按一次的用户。
-     */
     private fun backFromLyricsPage() {
-        if (backIsStepwise()) {
-            showPage(Page.PLAYER, -1)
-            return
-        }
-        if (backToQueueSource(slide = -1)) return
-        showPage(Page.PLAYER, -1)
+        if (backIsStepwise()) showPage(Page.PLAYER) else backFromPlayerPage()
     }
 
-    /** 播放页返回：同上，来源页不可用时走原逻辑（回主导航页）。 */
     private fun backFromPlayerPage() {
-        if (backToQueueSource(slide = -1)) return
-        backFromPlayer()
-    }
-
-    /**
-     * 返回队列来源页。歌单来源时用「当前播放歌曲所在歌单」重新填充歌单页，
-     * 避免浏览过别的歌单后返回看到不相干的列表。成功返回 true。
-     */
-    private fun backToQueueSource(slide: Int): Boolean {
-        val src = queueSourcePage ?: return false
-        if (src == Page.PLAYLIST) {
-            val song = playbackService?.currentSongSafe()
-            val lib = library
-            // 2.14：先看是不是自建歌单发起的队列。自建歌单不属于 lib.playlists
-            // （它是用户手写的集合），必须单独查，否则从自建歌单播放后按返回会
-            // 找不到歌单、退回主导航页。
-            if (song != null) {
-                val uriStr = song.uri.toString()
-                val own = CustomPlaylistStore.load(this).entries.firstOrNull { (_, uris) ->
-                    uris.contains(uriStr)
-                }
-                if (own != null) {
-                    openCustomPlaylist(own.key)
-                    showPage(Page.PLAYLIST, slide)
-                    return true
-                }
-            }
-            val pl = if (song != null && lib != null) {
-                lib.playlists.firstOrNull {
-                    it.name == song.folder && it.songs.any { s -> s.uri == song.uri }
-                }
-            } else {
-                null
-            }
-            if (pl != null) {
-                bindPlaylist(pl)
-                showPage(Page.PLAYLIST, slide)
-                return true
-            }
-            // 当前队列没有对应歌单（全库队列等）→ 回列表页会显示旧数据，放弃
-            return false
-        }
-        showPage(src, slide)
-        return true
+        // 直接显示进入前的实例，保留分段、目录、列表及滚动位置。切歌不改变返回目标。
+        val target = playerReturnPage ?: queueSourcePage
+        if (target != null) showPage(target) else selectModule(currentModule)
     }
 
     // ---------- 扫描与数据 ----------
@@ -3331,7 +3320,7 @@ class MainActivity : AppCompatActivity() {
         discoverSongs = lib.allSongs.shuffled().take(8)
         // 3.0：副标题换成随机的一句话（每次进页/换一批都会换）
         updateDiscoverSubtitle()
-        // 2.16：第一首做主推荐（整行大卡片），其余进下方两列网格
+        findViewById<View>(R.id.discoverScroll).scrollTo(0, 0)
         val primary = discoverSongs.firstOrNull()
         findViewById<View>(R.id.discoverPrimary).visibility =
             if (primary != null) View.VISIBLE else View.GONE
@@ -3391,7 +3380,7 @@ class MainActivity : AppCompatActivity() {
             loadArtistsIfNeeded()
             refreshAlphaIndex(artistGroups.map { it.first }, skipFirst = false)
         } else {
-            refreshAlphaIndex(playlistList().map { it.name }, skipFirst = true)
+            refreshFolderIndex()
         }
     }
 
@@ -3842,7 +3831,7 @@ class MainActivity : AppCompatActivity() {
         val idx = resumeSongs.indexOfFirst { it.uri == song.uri }
         if (idx < 0) return
         // 恢复的队列来自某个文件夹歌单：后台把歌单页数据也填好（不切页），
-        // 之后从歌词/播放页按返回键能直接回到这条队列的音轨界面
+        // 只有没有浏览入口时才用队列来源兜底
         if (folderPlaylist != null) {
             bindPlaylist(folderPlaylist)
             queueSourcePage = Page.PLAYLIST
@@ -4087,6 +4076,10 @@ class MainActivity : AppCompatActivity() {
         // 改不了原文时要说清**真实原因**，别一律甩「内嵌」—— 见 [LyricEditRules.reasonOf]。
         // 粉丝「载着余晖的小船」：明明没有内嵌歌词也被这么告知，改不了还一头雾水。
         if (!isTranslation) {
+            if (ManualLyrics(this).get(song.uri) != null) {
+                toast("手动关联期间原文只读，可导出副本或解除关联")
+                return
+            }
             when (LyricEditRules.reasonOf(lastLyricName)) {
                 LyricEditRules.Reason.EMBEDDED -> {
                     toast(getString(R.string.lyric_edit_readonly))
@@ -4288,13 +4281,49 @@ class MainActivity : AppCompatActivity() {
     /** 歌词页是否处于全屏（隐藏标题与工具栏，让歌词占满）。 */
     private var lyricsFullscreen = false
 
-    /** 进入/退出歌词全屏；退出入口是返回键与右下角浮动按钮。 */
+    private fun showLyricLinks() {
+        if (lyricLinkBusy) return toast("正在读取字幕，请稍候")
+        val song = lastSong ?: return toast("请先播放要关联歌词的音轨")
+        val manual = ManualLyrics(this)
+        val linked = manual.get(song.uri)
+        val choices = mutableListOf(
+            if (linked == null) "选择歌词或字幕文件…" else "更换关联文件…",
+            "草稿与备份"
+        )
+        if (linked != null) choices.add("解除关联，恢复自动匹配")
+        AccentDialogBuilder(this)
+            .setTitle("歌词与字幕 · " + song.title +
+                (linked?.let { "\n已关联（只读）：" + it.displayName } ?: ""))
+            .setItems(choices.toTypedArray()) { _, index ->
+                when (index) {
+                    0 -> {
+                        pendingLyricAudio = song.uri.toString()
+                        try {
+                            // 文件提供方常把 LRC/VTT 标为通用二进制类型，选回后再校验。
+                            lyricPicker.launch(arrayOf("*/*"))
+                        } catch (_: android.content.ActivityNotFoundException) {
+                            pendingLyricAudio = null
+                            toast("系统文件选择器不可用")
+                        }
+                    }
+                    1 -> showLyricRecovery(song)
+                    2 -> lyricTask({ manual.unlink(song.uri) }) { toast("已恢复自动匹配") }
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
     private fun showLyricOrigin() {
         val name = lastLyricName
         val label = when {
             lastSong == null -> "暂无歌曲"
             asrRunning && lastSong?.uri?.toString() == asrLiveUri -> "正在识别"
             playbackService?.lyricsLoading() == true -> "正在读取歌词"
+            name?.startsWith(ManualLyrics.PREFIX) == true ->
+                "手动 " + name.substringAfterLast('.').uppercase(Locale.ROOT) + " · 只读"
+            lastSong?.let { ManualLyrics(this).get(it.uri) } != null ->
+                if (name == null) "关联失效 · 暂无歌词" else "关联失效 · 已回退"
             name == LyricSourceRules.EMBEDDED_LABEL -> "内嵌歌词 · 只读"
             name == "识别歌词" -> "识别歌词 · 本机"
             name.isNullOrBlank() -> "暂无歌词"
@@ -4302,11 +4331,12 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<TextView>(R.id.lyricOrigin).apply {
             isEnabled = lastSong != null
-            text = if (isEnabled) "$label  ·  草稿与备份  ›" else label
+            text = if (isEnabled) "$label  ·  关联字幕 / 草稿与备份  ›" else label
             contentDescription = listOfNotNull(name, text.toString()).distinct().joinToString("，")
         }
     }
 
+    /** 进入/退出歌词全屏；退出入口是返回键与右下角浮动按钮。 */
     private fun setLyricsFullscreen(on: Boolean) {
         findViewById<View>(R.id.lyricOrigin).visibility = if (on) View.GONE else View.VISIBLE
         lyricsFullscreen = on
@@ -5263,6 +5293,7 @@ class MainActivity : AppCompatActivity() {
         tintAccentViews(view, android.content.res.ColorStateList.valueOf(ThemeManager.accent(this)))
         val chkAutoScan = view.findViewById<CheckBox>(R.id.chkAutoScan)
         val chkAutoTrans = view.findViewById<CheckBox>(R.id.chkAutoTrans)
+        view.findViewById<Button>(R.id.btnLinkLyrics).setOnClickListener { showLyricLinks() }
         val chkLyricEmbeddedFirst = view.findViewById<CheckBox>(R.id.chkLyricEmbeddedFirst)
         val chkTitleFromFilename = view.findViewById<CheckBox>(R.id.chkTitleFromFilename)
         val rgLyric = view.findViewById<RadioGroup>(R.id.rgLyricSize)
@@ -5469,7 +5500,7 @@ class MainActivity : AppCompatActivity() {
                 refreshCurrentPlaylistSongs()
                 applyLibraryHeader()
                 applyLibrarySegRow()
-                refreshAlphaIndex(playlistList().map { it.name }, skipFirst = true)
+                refreshFolderIndex()
                 updateSeekButtons()
                 playbackService?.refreshDesktopLyricsStyle()
                 // 标题显示来源变了：重新扫描让歌名立即切换（标签标题 ↔ 文件名）
@@ -5602,12 +5633,6 @@ class MainActivity : AppCompatActivity() {
             settingsDialog?.dismiss()
             showEqualizerDialog()
         }
-        // 3.0.5：空库时的首次引导（音乐库页那块空白区域）
-        findViewById<Button>(R.id.btnEmptyScan).setOnClickListener { startScanAll() }
-        findViewById<Button>(R.id.btnEmptyAddFolder).setOnClickListener {
-            treePicker.launch(null)
-        }
-
         // 3.0.5：扫描入口在一级页最前面（新用户第一件事就是让它找到音乐）
         view.findViewById<Button>(R.id.btnScanHome).setOnClickListener {
             settingsDialog?.dismiss()
@@ -6436,14 +6461,14 @@ class MainActivity : AppCompatActivity() {
     private fun isFolderPlaylist(name: String): Boolean =
         library?.playlists?.any { it.name == name } == true
 
-    private fun showPlaylistCoverMenu(name: String) {
+    private fun showPlaylistCoverMenu(name: String, virtual: Boolean = false) {
         val labels = mutableListOf(
             getString(R.string.cover_set),
             getString(R.string.cover_clear),
             getString(R.string.batch_cover)
         )
         // 2.14：真实文件夹歌单才能删（「全部歌曲」是虚拟项、删了没意义）
-        val canDelete = isFolderPlaylist(name)
+        val canDelete = !virtual && isFolderPlaylist(name)
         if (canDelete) labels.add(getString(R.string.hide_folder))
         val idxDelete = if (canDelete) 3 else -1
         AccentDialogBuilder(this)
@@ -6460,7 +6485,7 @@ class MainActivity : AppCompatActivity() {
                         refreshLibGrid()
                         toast(getString(R.string.cover_cleared))
                     }
-                    2 -> showBatchCoverPicker(name)
+                    2 -> showBatchCoverPicker(name, virtual)
                     idxDelete -> confirmHideFolder(name)
                 }
             }
@@ -6474,6 +6499,7 @@ class MainActivity : AppCompatActivity() {
      * 都能删（删除按 [TreeNode.path] 整棵子树隐藏——「这个系列我全不要了」）。
      */
     private fun showTreeNodeMenu(node: TreeNode) {
+        if (node.path.isEmpty()) return showPlaylistCoverMenu(node.name, virtual = true)
         val labels = mutableListOf<String>()
         val pl = node.playlist
         if (pl != null) {
@@ -6535,9 +6561,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 歌单批量设置封面：多选歌曲（含全选），统一选一张图应用到勾选歌曲。 */
-    private fun showBatchCoverPicker(playlistName: String) {
-        val pl = library?.playlists?.firstOrNull { it.name == playlistName }
-        val songs = pl?.songs
+    private fun showBatchCoverPicker(playlistName: String, all: Boolean = false) {
+        val songs = if (all) library?.allSongs else library?.playlists?.firstOrNull { it.name == playlistName }?.songs
         if (songs.isNullOrEmpty()) {
             toast(getString(R.string.batch_cover_empty))
             return
@@ -6611,6 +6636,7 @@ class MainActivity : AppCompatActivity() {
      * - 任意点击 / 返回键都能关掉，不需要额外按钮。
      * - 没有封面时给一句提示，而不是弹一个纯黑窗口。
      */
+    @Suppress("DEPRECATION")
     private fun showCoverZoom() {
         val bmp = currentCoverBmp
         if (bmp == null) {
@@ -6632,11 +6658,25 @@ class MainActivity : AppCompatActivity() {
         }
         val dialog = android.app.Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         dialog.setContentView(root)
-        // 全屏铺满，不留系统默认边距（否则「放大」看着只大了一点）
-        dialog.window?.setLayout(
-            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-            android.view.ViewGroup.LayoutParams.MATCH_PARENT
-        )
+        dialog.window?.apply {
+            setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT)
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.BLACK))
+            androidx.core.view.WindowCompat.setDecorFitsSystemWindows(this, false)
+            if (Build.VERSION.SDK_INT >= 28) {
+                attributes = attributes.apply {
+                    layoutInDisplayCutoutMode =
+                        android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+            statusBarColor = Color.BLACK
+            androidx.core.view.WindowCompat.getInsetsController(this, decorView).apply {
+                isAppearanceLightStatusBars = false
+                systemBarsBehavior =
+                    androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+            }
+        }
         root.setOnClickListener { dialog.dismiss() }
         dialog.show()
     }
@@ -8033,7 +8073,8 @@ class MainActivity : AppCompatActivity() {
         if (translating) return
         if (!hasTranslationConfig()) return
         if (asrRunning || translationPage?.hasHistory() != false) return
-        if (LyricTranslator.isChinesePrimarily(lines)) return
+        if (LyricTranslator.isChinesePrimarily(lines) ||
+            AsrTranslationPolicy.isChineseSource(this, song.uri.toString(), lines)) return
         translateCurrentLyric()
     }
 
@@ -8073,7 +8114,7 @@ class MainActivity : AppCompatActivity() {
             )
             .setPositiveButton(R.string.ok) { _, _ ->
                 val ok = try {
-                    SpeechRecManager.modelDir(this).deleteRecursively()
+                    SpeechRecManager.clearModelFiles(SpeechRecManager.modelDir(this), SpeechRecManager.currentSpec(this))
                 } catch (e: Exception) {
                     false
                 }
@@ -8097,7 +8138,9 @@ class MainActivity : AppCompatActivity() {
                 if (ready) {
                     getString(R.string.asr_ready_msg, spec.displayName)
                 } else {
-                    getString(R.string.asr_need_model_msg, spec.displayName, spec.sizeMb)
+                    getString(R.string.asr_need_model_msg, spec.displayName, spec.sizeMb) +
+                        "\n\n待补齐或修复（已校验的文件会保留）\n" +
+                        SpeechRecManager.missingFiles(this, spec).joinToString("\n")
                 }
             )
             .setNegativeButton(R.string.close, null)
@@ -8378,30 +8421,30 @@ class MainActivity : AppCompatActivity() {
 
     /** 模型下载（后台线程 + 进度弹窗）。 */
     private fun showAsrDownloadDialog() {
-        asrCancelled = false
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val spec = SpeechRecManager.currentSpec(this)
         val dlg = AccentDialogBuilder(this)
             .setTitle(R.string.asr_title)
             .setMessage(getString(R.string.asr_downloading))
-            .setNegativeButton(R.string.cancel) { _, _ -> asrCancelled = true }
-            // 卡住时的出路（3.0）：4 个文件里 tokens.txt 最小、又是镜像站上的非 LFS 文件，
-            // 实测偶发拉不动 → 进度永远停在第 4 个文件的 0%，用户会以为 App 坏了。
-            // 之前「手动导入」只在「模型未就绪」对话框里，正卡在下载中的用户看不到，故补在这里。
-            .setNeutralButton(R.string.asr_stuck_btn) { _, _ -> showAsrStuckHelp() }
+            .setNegativeButton(R.string.cancel) { _, _ -> cancelled.set(true) }
+            .setNeutralButton(R.string.asr_stuck_btn) { _, _ ->
+                cancelled.set(true)
+                showAsrStuckHelp()
+            }
             .show()
+        dlg.setOnCancelListener { cancelled.set(true) }
         SpeechRecManager.downloadModel(
             this,
             onProgress = { idx, pct ->
                 runOnUiThread {
                     if (!dlg.isShowing) return@runOnUiThread
-                    val totalFiles =
-                        SpeechRecManager.currentSpec(this@MainActivity).files.size
-                    dlg.setMessage(
-                        getString(R.string.asr_downloading_file, idx + 1, totalFiles, pct)
-                    )
+                    dlg.setMessage(getString(R.string.asr_downloading_file, idx + 1, spec.files.size, pct) +
+                        "\n" + spec.files[idx].candidates.first())
                 }
             },
             onDone = { ok, err ->
                 runOnUiThread {
+                    if (cancelled.get() || isDestroyed || isFinishing) return@runOnUiThread
                     if (dlg.isShowing) dlg.dismiss()
                     PlaybackLog.log("asr model download ok=$ok err=$err")
                     if (ok) {
@@ -8412,23 +8455,17 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             },
-            isCancelled = { asrCancelled }
+            isCancelled = { cancelled.get() }
         )
     }
 
-    /**
-     * 下载卡住时的手动方案（3.0）。
-     *
-     * 场景：tokens.txt 是镜像站上的非 LFS 小文件，实测偶发拉不动，
-     * 进度会一直停在第 4 个文件的 0% —— 用户报的「卡在 3/4」就是它。
-     * 这里给两条出路：直接打开模型网站、或复制链接自行打开（无浏览器/无网时兜底）。
-     * 补文件仍走既有的「手动导入模型文件」，按文件名匹配，缺哪个补哪个。
-     */
     private fun showAsrStuckHelp() {
-        val url = getString(R.string.asr_model_url_raw)
+        val spec = SpeechRecManager.currentSpec(this)
+        val url = spec.filePage
+        val missing = SpeechRecManager.missingFiles(this, spec)
         AccentDialogBuilder(this)
             .setTitle(R.string.asr_stuck_title)
-            .setMessage(R.string.asr_stuck_msg)
+            .setMessage(getString(R.string.asr_stuck_msg, spec.displayName, missing.joinToString("\n")))
             .setPositiveButton(R.string.asr_stuck_open) { _, _ ->
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
@@ -8647,7 +8684,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun reviewLyric(
         song: Song, store: LyricStore, file: java.io.File, label: String,
-        generated: List<LrcLine>? = null
+        generated: List<LrcLine>? = null, recognitionSpec: AsrModelSpecs.Spec? = null
     ) {
         val lib = fullLibrary
         val embedded = lastSong?.uri == song.uri && lastLyricName == LyricSourceRules.EMBEDDED_LABEL
@@ -8674,12 +8711,17 @@ class MainActivity : AppCompatActivity() {
                 }) { saved ->
                     toast("已保存到${saved.description}")
                     if (!copy) {
+                        val key = song.uri.toString()
+                        if (generated != null && recognitionSpec != null) {
+                            AsrTranslationPolicy.saved(this, key, recognitionSpec, generated)
+                        }
                         if (playbackService?.currentSongSafe()?.uri == song.uri) {
                             playbackService?.reloadCurrentLyric()
                         }
                         if (saved.external && source == null) rescanFolderForAsr(song.uri)
-                        val key = song.uri.toString()
-                        if (generated != null && hasTranslationConfig() && TranslationVault.open(this, key, generated.toSubtitleLines()).view().isEmpty()) {
+                        if (generated != null && recognitionSpec != null &&
+                            AsrTranslationPolicy.allowAutomatic(recognitionSpec) && hasTranslationConfig() &&
+                            TranslationVault.open(this, key, generated.toSubtitleLines()).view().isEmpty()) {
                             translateGeneratedLyrics(key, generated)
                         }
                     }
@@ -8722,6 +8764,7 @@ class MainActivity : AppCompatActivity() {
         // 3.0.1：把这条路径每一步都记下来 —— 粉丝的闪退就发生在 asr start 之前，
         // 那段以前没有任何日志，事后完全看不出崩在哪（native 崩连崩溃日志都不给）
         PlaybackLog.log("asr startAsrTranscribe uri=$uri script=${scriptText?.length ?: 0}chars")
+        val recognitionSpec = SpeechRecManager.currentSpec(this)
         asrRunning = true
         generationCancelled = false
         asrLiveUri = null
@@ -8779,7 +8822,8 @@ class MainActivity : AppCompatActivity() {
                     // 而这里是在 **ASR 识别线程内同步调用** —— 会把识别本身一起拖慢。
                     // 改为识别完成后一次性翻译（完成回调里走 translateGeneratedLyrics），
                     // 译文最终一致，只是没有「边识别边出译文」的中间态。
-                    if (translationProvider() != TranslationProvider.LOCAL &&
+                    if (AsrTranslationPolicy.allowAutomatic(recognitionSpec) &&
+                        translationProvider() != TranslationProvider.LOCAL &&
                         hasTranslationConfig() && asrLiveUri != null
                     ) {
                         val cfg = translationConfig()
@@ -8845,7 +8889,8 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
                 },
-                isCancelled = { generationCancelled || isDestroyed }
+                isCancelled = { generationCancelled || isDestroyed },
+                spec = recognitionSpec
             ) { ok, msg, draftName, lines ->
                 runCatching { if (asrWakeLock.isHeld) asrWakeLock.release() }
                 runOnUiThread {
@@ -8871,7 +8916,7 @@ class MainActivity : AppCompatActivity() {
                             .show()
                     } else {
                         lyricTask({ java.io.File(store.files.current.parentFile, draftName) }) { file ->
-                            reviewLyric(song, store, file, "识别完成 · ${lines.size} 行", lines)
+                            reviewLyric(song, store, file, "识别完成 · ${lines.size} 行", lines, recognitionSpec)
                         }
                     }
                 }
@@ -9242,6 +9287,16 @@ class MainActivity : AppCompatActivity() {
         refreshTree()
     }
 
+    private fun refreshFolderIndex() {
+        if (isTreeMode()) {
+            val nodes = treeAdapter.currentItems()
+            refreshAlphaIndex(nodes.map { it.name }, skipFirst = nodes.firstOrNull()?.path == currentTreeParentPath(),
+                forceRecycler = recyclerPlaylists)
+        } else {
+            refreshAlphaIndex(playlistList().map { it.name }, skipFirst = true)
+        }
+    }
+
     /** 渲染当前层节点 + 面包屑路径。 */
     private fun refreshTree() {
         // 进入某文件夹时，如果它自己也有歌（即同时有音声和子文件夹），
@@ -9251,7 +9306,12 @@ class MainActivity : AppCompatActivity() {
         // 是算出来的，混进拖拽记录就变成两套规则打架
         val byUserOrder = treeSortMode() == LibraryTree.SORT_DEFAULT
         val nodes: List<TreeNode> = if (treeStack.isEmpty()) {
-            if (byUserOrder) TreeOrderStore.apply(this, "", treeRoots) else treeRoots
+            val folders = if (byUserOrder) TreeOrderStore.apply(this, "", treeRoots) else treeRoots
+            val songs = library?.allSongs
+            if (songs.isNullOrEmpty()) folders else {
+                val name = getString(R.string.all_songs)
+                listOf(TreeNode(name, "", 0, Playlist(name, songs))) + folders
+            }
         } else {
             val cur = treeStack.last()
             val own = cur.playlist?.let { pl ->
@@ -9272,21 +9332,13 @@ class MainActivity : AppCompatActivity() {
         }
         // 3.0.6：树形模式下的把手显隐与可拖项
         treeAdapter.setDragHandleVisible(treeDragEnabled())
-        // 「本文件夹的歌曲」那行的 path 与父目录相同（见上方构造），据此把它排除在排序外
-        val ownPath = currentTreeParentPath()
+        // 两种固定行的 path 都等于所在层的路径，根层用空串，其余用当前目录路径。
+        val parent = currentTreeParentPath()
         treeAdapter.canDragItem = { pos ->
-            val n = nodes.getOrNull(pos)
-            n != null && (treeStack.isEmpty() || n.path != ownPath)
+            treeAdapter.currentItems().getOrNull(pos)?.let { it.path != parent } == true
         }
         treeAdapter.submit(nodes)
-        // 3.0.6：树形当前层也能用字母导航（弱志：按名称排序时树形也该有）。
-        // 虚拟行「本文件夹的歌曲」不是真实节点，跳过它（skipFirst），否则会被当成 B 桶。
-        val ownRowExists = treeStack.isNotEmpty() && treeStack.last().playlist != null
-        refreshAlphaIndex(
-            nodes.map { it.name },
-            skipFirst = ownRowExists,
-            forceRecycler = recyclerPlaylists
-        )
+        refreshFolderIndex()
         // 3.0.1：回到这一层时还原滚动位置（submit 后 RecyclerView 必然回到顶部）。
         // 没有记录 = 第一次进入这一层 → 从头看。
         val memo = treeScrollMemo[treeStack.size]
@@ -9351,7 +9403,8 @@ class MainActivity : AppCompatActivity() {
                 recyclerView: androidx.recyclerview.widget.RecyclerView,
                 viewHolder: androidx.recyclerview.widget.RecyclerView.ViewHolder
             ): Int = makeMovementFlags(
-                if (treeDragEnabled()) ItemTouchHelper.UP or ItemTouchHelper.DOWN else 0,
+                if (treeDragEnabled() && treeAdapter.canDragItem?.invoke(viewHolder.bindingAdapterPosition) == true)
+                    ItemTouchHelper.UP or ItemTouchHelper.DOWN else 0,
                 0
             )
 
@@ -9395,9 +9448,21 @@ class MainActivity : AppCompatActivity() {
     private fun saveTreeOrder() {
         val parentPath = currentTreeParentPath()
         val paths = treeAdapter.currentItems()
-            .filter { treeStack.isEmpty() || it.path != parentPath }
+            .filter { it.path != parentPath }
             .map { it.path }
         TreeOrderStore.saveLevel(this, parentPath, paths)
+    }
+
+    internal fun moveLibraryGridItem(from: Int, to: Int): Boolean {
+        if (recyclerPlaylists.adapter !== gridAdapter || !playlistDragEnabled()) return false
+        val positions = gridAdapter.currentItems().indices
+        if (from !in positions || to !in positions || from == to) return false
+        if (gridAdapter.canDragItem?.invoke(from) == false ||
+            gridAdapter.canDragItem?.invoke(to) == false) return false
+        gridAdapter.move(from, to)
+        // 换列后旧的左右间距仍可能缓存在卡片上，连同被挤动的卡片一起重算。
+        recyclerPlaylists.invalidateItemDecorations()
+        return true
     }
 
     /**
@@ -9431,15 +9496,7 @@ class MainActivity : AppCompatActivity() {
                 viewHolder: androidx.recyclerview.widget.RecyclerView.ViewHolder,
                 target: androidx.recyclerview.widget.RecyclerView.ViewHolder
             ): Boolean {
-                val from = viewHolder.bindingAdapterPosition
-                val to = target.bindingAdapterPosition
-                if (from < 0 || to < 0) return false
-                // 固定项（首项「全部歌曲」）既不能被拖走，也不能被别的项挤掉位次
-                if (gridAdapter.canDragItem?.invoke(from) == false) return false
-                if (gridAdapter.canDragItem?.invoke(to) == false) return false
-                // 只用 adapter 返回的新列表即可：网格的顺序源就是它自己的 items
-                gridAdapter.move(from, to)
-                return true
+                return moveLibraryGridItem(viewHolder.bindingAdapterPosition, target.bindingAdapterPosition)
             }
 
             override fun onSwiped(
@@ -9453,6 +9510,10 @@ class MainActivity : AppCompatActivity() {
                 viewHolder: androidx.recyclerview.widget.RecyclerView.ViewHolder
             ) {
                 super.clearView(recyclerView, viewHolder)
+                // 等拖动动画和预布局结束后，按最终列号再校正一次。
+                recyclerView.post {
+                    if (recyclerView.adapter === gridAdapter) recyclerView.invalidateItemDecorations()
+                }
                 savePlaylistOrder(gridAdapter.currentItems())
             }
         })
@@ -9581,8 +9642,9 @@ class MainActivity : AppCompatActivity() {
                 recyclerPlaylists.adapter = treeAdapter
             }
             // 3.0.6：树形视图跟随音乐库页的排序下拉（此前写死按名称，选什么都像是没生效）
+            // 和网格共用同一份歌单，首项是虚拟全库，不能把它作为真实路径建树。
             treeRoots = LibraryTree.build(
-                list,
+                list.drop(1),
                 sortMode = treeSortMode(),
                 recent = RecentPlaylist.load(this),
                 seed = randomSeed
@@ -9654,6 +9716,7 @@ class MainActivity : AppCompatActivity() {
     private fun refreshLibGrid() {
         gridAdapter.notifyDataSetChanged()
         treeAdapter.notifyDataSetChanged()
+        searchAdapter.notifyDataSetChanged()
     }
 
     /**

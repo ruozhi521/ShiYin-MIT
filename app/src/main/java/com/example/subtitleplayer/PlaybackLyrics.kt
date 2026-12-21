@@ -5,13 +5,19 @@ import android.content.Context
 /** 播放和找回旧版译文必须使用相同的歌词来源、解码和解析顺序。仅在后台调用。 */
 internal class PlaybackLyrics(private val context: Context) {
     fun load(song: Song, refs: Map<String, LyricRef>): Pair<List<SubtitleLine>, String>? {
+        val manual = ManualLyrics(context)
+        val linked = manual.get(song.uri)
+        if (linked != null) {
+            val lines = runCatching { manual.read(linked) }.getOrNull()
+            if (!lines.isNullOrEmpty()) return lines to (ManualLyrics.PREFIX + linked.displayName)
+        }
         val order = LyricSourceRules.order(
             context.getSharedPreferences("player", Context.MODE_PRIVATE)
                 .getBoolean(LyricSourceRules.KEY_EMBEDDED_FIRST, false)
         )
         for (source in order) {
             val loaded = when (source) {
-                LyricSourceRules.Source.EXTERNAL -> loadExternalLyric(song, refs)
+                LyricSourceRules.Source.EXTERNAL -> loadExternalLyric(song, refs, linked)
                 LyricSourceRules.Source.ASR -> loadAsrLyric(song)
                 LyricSourceRules.Source.EMBEDDED -> loadEmbeddedLyric(song)
             }
@@ -26,8 +32,9 @@ internal class PlaybackLyrics(private val context: Context) {
      * 读失败（文件被删/无权限/空）返回 null，交给下一个来源 ——
      * 不能因为一个坏文件就整首歌没歌词。
      */
-    private fun loadExternalLyric(song: Song, refs: Map<String, LyricRef>): Pair<List<SubtitleLine>, String>? {
+    private fun loadExternalLyric(song: Song, refs: Map<String, LyricRef>, linked: LyricRef?): Pair<List<SubtitleLine>, String>? {
         val ref = LibraryScanner.findLyric(song, refs) ?: return null
+        if (linked != null && ManualLyrics.sameDocument(linked.uri, ref.uri)) return null
         return try {
             val bytes = context.contentResolver.openInputStream(ref.uri)?.use { it.readBytes() }
             if (bytes == null || bytes.isEmpty()) return null

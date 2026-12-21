@@ -98,7 +98,6 @@ object SpeechRecManager {
     /** 旧调用点兼容：当前模型的目录。 */
     fun modelDir(context: Context): File = dirFor(context, currentSpec(context))
 
-    private const val TOKENS_FILE = "tokens.txt"
 
     /**
      * 某角色已就绪的文件名（不存在、或**长度对不上账本**时返回 null）。
@@ -119,7 +118,7 @@ object SpeechRecManager {
             val f = File(dir, name)
             if (!f.exists()) continue
             val len = f.length()
-            if (!AsrModelRules.isUsable(name, len, sizes[name])) {
+            if (!AsrModelRules.isUsable(name, len, ChineseAsrFiles.size(name) ?: sizes[name])) {
                 // 只给「看着像模型但长度不对」的情况记日志，免得天天刷 0 字节的噪音
                 if (len > 1024) {
                     PlaybackLog.log(
@@ -128,6 +127,7 @@ object SpeechRecManager {
                 }
                 continue
             }
+            if (!AsrVocabulary.matches(spec.id, name, f)) continue
             return f
         }
         return null
@@ -169,6 +169,13 @@ object SpeechRecManager {
         }
     }
 
+    /** 日语沿用根目录，中文和韩语是其子目录。只清理当前语言的文件。 */
+    internal fun clearModelFiles(dir: File, spec: AsrModelSpecs.Spec): Boolean {
+        val names = spec.files.flatMap { it.candidates }.flatMap { listOf(it, "$it.part", "$it.tmp") } +
+            listOf(AsrModelRules.SIZES_FILE, HOTWORDS_FILE)
+        return names.map { File(dir, it) }.filter { it.isFile }.map { it.delete() }.all { it }
+    }
+
     /** 当前选中的模型是否就绪。 */
     fun isModelReady(context: Context): Boolean = isModelReady(context, currentSpec(context))
 
@@ -177,12 +184,8 @@ object SpeechRecManager {
         return spec.files.all { resolvedFile(context, spec, it.role) != null }
     }
 
-    private fun isSaneContent(bytes: ByteArray, n: Int, name: String): Boolean {
-        // onnx 是二进制（protobuf），tokens.txt 是文本：只要不是 '<' 开头的 HTML 即可
-        if (n > 0 && bytes[0] == '<'.code.toByte()) return false
-        if (name == TOKENS_FILE && n < 1024) return false
-        return true
-    }
+    fun missingFiles(context: Context, spec: AsrModelSpecs.Spec): List<String> =
+        spec.files.filter { resolvedFile(context, spec, it.role) == null }.map { it.candidates.first() }
 
     /**
      * 下载模型（后台线程）。onProgress(第几个文件 0-based, 当前文件百分比)。
@@ -196,100 +199,107 @@ object SpeechRecManager {
     ) {
         val spec = currentSpec(context)
         Thread {
-            val dir = dirFor(context, spec).apply { mkdirs() }
-            for ((idx, mf) in spec.files.withIndex()) {
-                val existing = resolvedFile(context, spec, mf.role)
-                if (existing != null) {
-                    onProgress(idx, 100)
-                    continue
-                }
-                var downloaded: File? = null
-                var lastErr: String? = null
-                // 整体重试 4 轮（镜像小文件请求时好时坏，实测需要多试）；
-                // 退避递增 3/6/9 秒，防忙时连续撞墙
-                attempt@ for (attempt in 0 until 4) {
-                    if (attempt > 0) {
-                        PlaybackLog.log("asr model retry #${attempt + 1} for ${mf.role}")
-                        Thread.sleep(3000L * attempt)
+            // 同语言的重试等旧连接退出，避免取消后立即重开时同时写入同一分片。
+            synchronized(spec) {
+                val dir = dirFor(context, spec).apply { mkdirs() }
+                for ((idx, mf) in spec.files.withIndex()) {
+                    val existing = resolvedFile(context, spec, mf.role)
+                    if (existing != null) {
+                        onProgress(idx, 100)
+                        continue
                     }
-                    for (base in spec.sources) {
-                        for (name in mf.candidates) {
-                            if (isCancelledHook()) break@attempt
-                            try {
-                                val (conn, total) = openDownload(base + name)
-                                val tmp = File(dir, "$name.tmp")
-                                var acc = 0L
-                                var sane = true
+                    onProgress(idx, 0)
+                    var downloaded: File? = null
+                    var lastErr: String? = null
+                    // 整体重试 4 轮（镜像小文件请求时好时坏，实测需要多试）；
+                    // 退避递增 3/6/9 秒，防忙时连续撞墙
+                    attempt@ for (attempt in 0 until 4) {
+                        if (isCancelled()) return@Thread
+                        if (attempt > 0) {
+                            PlaybackLog.log("asr model retry #${attempt + 1} for ${mf.role}")
+                            Thread.sleep(3000L * attempt)
+                        }
+                        for (base in spec.sources) {
+                            for (name in mf.candidates) {
+                                if (isCancelled()) return@Thread
                                 try {
-                                    conn.inputStream.use { input ->
-                                        tmp.outputStream().use { out ->
-                                            val buf = ByteArray(64 * 1024)
-                                            var first = true
-                                            while (true) {
-                                                // 收满长度立即结束：hf-mirror 等代理不会主动断流，
-                                                // 等 EOF 会卡到读超时（2.0 实测）
-                                                if (total > 0 && acc >= total) break
-                                                val n = input.read(buf)
-                                                if (n < 0) break
-                                                if (first && n > 0 && buf[0] == '<'.code.toByte()) {
-                                                    sane = false
-                                                    break
-                                                }
-                                                first = false
-                                                out.write(buf, 0, n)
-                                                acc += n
-                                                if (total > 0) {
-                                                    onProgress(idx, ((acc * 100) / total).toInt().coerceIn(0, 100))
+                                    val size = ChineseAsrFiles.size(name)
+                                    val tmp = File(dir, "$name.part")
+                                    val offset = if (size != null && tmp.length() < size) tmp.length() else 0L
+                                    val (conn, reported) = openDownload(base + name, offset)
+                                    val total = size ?: reported
+                                    try {
+                                        var acc = if (size == null) 0L else ChineseAsrFiles.writeOffset(
+                                            offset, conn.responseCode, conn.getHeaderField("Content-Range"), size
+                                        ) ?: throw java.io.IOException("下载区间不匹配")
+                                        var lastPct = -1
+                                        var sane = true
+                                        try {
+                                            conn.inputStream.use { input ->
+                                                FileOutputStream(tmp, acc > 0).use { out ->
+                                                    val buf = ByteArray(64 * 1024)
+                                                    var first = acc == 0L
+                                                    while (true) {
+                                                        // 收满长度立即结束：hf-mirror 等代理不会主动断流，
+                                                        // 等 EOF 会卡到读超时（2.0 实测）
+                                                        if (total > 0 && acc >= total) break
+                                                        if (isCancelled()) return@Thread
+                                                        val n = input.read(buf)
+                                                        if (n < 0) break
+                                                        if (first && n > 0 && AsrVocabulary.rejectsPrefix(name, buf[0])) {
+                                                            sane = false
+                                                            break
+                                                        }
+                                                        first = false
+                                                        out.write(buf, 0, n)
+                                                        acc += n
+                                                        if (mf.role == "tokens" && acc > 1_048_576L) break
+                                                        if (total > 0) {
+                                                            val pct = ((acc * 100) / total).toInt().coerceIn(0, 99)
+                                                            if (pct != lastPct) onProgress(idx, pct)
+                                                            lastPct = pct
+                                                        }
+                                                    }
                                                 }
                                             }
+                                        } catch (e: java.net.SocketTimeoutException) {
+                                            // 只有能通过完整词表校验时才接受无长度响应的超时。
+                                            if (mf.role != "tokens") throw e
                                         }
+                                        if (isCancelled()) return@Thread
+                                        if (!sane || !AsrModelRules.isUsable(name, acc, total.takeIf { it > 0 }) ||
+                                            !AsrVocabulary.matches(spec.id, name, tmp) || !ChineseAsrFiles.matches(name, tmp)) {
+                                            if (!sane || acc >= total) tmp.delete()
+                                            lastErr = "$name 文件不完整或与${spec.displayName}模型不匹配"
+                                            continue
+                                        }
+                                        val target = File(dir, name)
+                                        if (!tmp.renameTo(target)) throw java.io.IOException("无法保存 $name")
+                                        // 3.0.1：把服务器声明的长度记进账本，之后按它核对完整性
+                                        recordSize(context, spec, name, if (mf.role == "tokens") acc else total)
+                                        downloaded = target
+                                        onProgress(idx, 100)
+                                        PlaybackLog.log("asr model OK ${mf.role} <- $base$name (${acc}B)")
+                                        break@attempt
+                                    } finally {
+                                        conn.disconnect()
+                                        if (size == null) tmp.delete()
                                     }
-                                } catch (e: java.net.SocketTimeoutException) {
-                                    // 【2.1】tokens.txt 这类非 LFS 小文件走 /api/resolve-cache
-                                    // （Cloudflare，Transfer-Encoding: chunked）：既没有
-                                    // Content-Length 也不主动断流。2.0 只能等 EOF → 挂到读超时 →
-                                    // 抛异常删掉已下数据重试 → 永远卡在 tokens.txt。
-                                    // 超时说明服务器不再发数据，按「读完」处理；长度不对下面会拦。
-                                    PlaybackLog.log("asr model read timeout as EOF name=$name acc=$acc total=$total")
+                                } catch (e: Exception) {
+                                    lastErr = "$name ${e.javaClass.simpleName}: ${e.message}"
                                 }
-                                conn.disconnect()
-                                if (!sane || acc < 1024) {
-                                    tmp.delete()
-                                    lastErr = "$name 内容异常（可能 404 页面）"
-                                    continue
-                                }
-                                if (total > 0 && acc < total) {
-                                    // 长度不足：超时兜底绝不能把截断的文件当成功
-                                    tmp.delete()
-                                    lastErr = "$name 长度不足 $acc/$total"
-                                    continue
-                                }
-                                val target = File(dir, name)
-                                if (!tmp.renameTo(target)) {
-                                    tmp.copyTo(target, overwrite = true)
-                                    tmp.delete()
-                                }
-                                // 3.0.1：把服务器声明的长度记进账本，之后按它核对完整性
-                                recordSize(context, spec, name, total)
-                                downloaded = target
-                                onProgress(idx, 100)
-                                PlaybackLog.log("asr model OK ${mf.role} <- $base$name (${acc}B)")
-                                break@attempt
-                            } catch (e: Exception) {
-                                lastErr = "$name ${e.javaClass.simpleName}: ${e.message}"
-                                File(dir, "$name.tmp").delete()
                             }
                         }
                     }
+                    if (downloaded == null) {
+                        PlaybackLog.log("asr model download FAIL ${mf.role}: $lastErr")
+                        onDone(false, "${mf.role} 文件（$lastErr）")
+                        return@Thread
+                    }
                 }
-                if (downloaded == null) {
-                    PlaybackLog.log("asr model download FAIL ${mf.role}: $lastErr")
-                    onDone(false, "${mf.role} 文件（$lastErr）")
-                    return@Thread
-                }
+                PlaybackLog.log("asr model download ALL DONE")
+                onDone(true, null)
             }
-            PlaybackLog.log("asr model download ALL DONE")
-            onDone(true, null)
         }.start()
     }
 
@@ -303,7 +313,7 @@ object SpeechRecManager {
      * 于是拿不到长度、只能死等 EOF —— 这正是 2.0「下载总是卡在 tokens.txt」的根因。
      * 手动跟随既能在 307 响应头读到 Content-Range/X-Linked-Size，又能继续取到数据流。
      */
-    private fun openDownload(url: String): Pair<HttpURLConnection, Long> {
+    private fun openDownload(url: String, offset: Long): Pair<HttpURLConnection, Long> {
         var urlStr = url
         var total = -1L
         var hops = 0
@@ -312,11 +322,11 @@ object SpeechRecManager {
             c.connectTimeout = 20_000
             c.readTimeout = 30_000
             c.instanceFollowRedirects = false
-            c.setRequestProperty("User-Agent", "ShiYin/2.1")
+            c.setRequestProperty("User-Agent", "ShiYin/3.2")
             // 明确要未压缩：gzip 会让 Content-Length 与实际读到的字节数对不上
             c.setRequestProperty("Accept-Encoding", "identity")
             // 带 Range：这样响应里会回 Content-Range，里面就带总长度
-            c.setRequestProperty("Range", "bytes=0-")
+            c.setRequestProperty("Range", "bytes=$offset-")
             val code = c.responseCode
             parseTotalLen(c)?.let { if (it > 0) total = it }
             if (code in 300..399) {
@@ -354,11 +364,9 @@ object SpeechRecManager {
     @Volatile
     var cancelFlagForTest: Boolean = false
 
-    private fun isCancelledHook(): Boolean = cancelFlagForTest
 
     /** 手动导入模型文件（SAF 多选）：文件名匹配任一候选即拷入模型目录。返回成功数。 */
-    fun importModelFiles(context: Context, uris: List<Uri>): Int {
-        val spec = currentSpec(context)
+    fun importModelFiles(context: Context, uris: List<Uri>, spec: AsrModelSpecs.Spec): Int = synchronized(spec) {
         val dir = dirFor(context, spec).apply { mkdirs() }
         val known = spec.files.flatMap { it.candidates }.toSet()
         var imported = 0
@@ -375,12 +383,14 @@ object SpeechRecManager {
                 // 3.0.1：手动导入也按账本核对 —— 用户在浏览器里下到一半的文件，
                 // 在这里就被拒掉，而不是等识别时把半个 onnx 喂给 sherpa 再崩。
                 // 账本里没有记录（纯手动导入、从没下载过）时退化为下限判定。
-                if (AsrModelRules.isUsable(name, len, loadSizes(context, spec)[name])) {
+                val expected = if (name == "tokens.txt" || name == "bpe.model") null
+                    else ChineseAsrFiles.size(name) ?: loadSizes(context, spec)[name]
+                if (AsrModelRules.isUsable(name, len, expected) && AsrVocabulary.matches(spec.id, name, tmp) &&
+                    ChineseAsrFiles.matches(name, tmp)) {
                     val target = File(dir, name)
-                    if (!tmp.renameTo(target)) {
-                        tmp.copyTo(target, overwrite = true)
-                        tmp.delete()
-                    }
+                    if (!tmp.renameTo(target)) throw java.io.IOException("无法替换 $name")
+                    File(dir, "$name.part").delete()
+                    recordSize(context, spec, name, len)
                     imported++
                     PlaybackLog.log("asr import OK $name (${len}B)")
                 } else {
@@ -394,7 +404,7 @@ object SpeechRecManager {
             }
         }
         PlaybackLog.log("asr import done: $imported files")
-        return imported
+        imported
     }
 
     private fun queryDisplayName(context: Context, uri: Uri): String? = try {
@@ -414,8 +424,8 @@ object SpeechRecManager {
     /** tokens.txt 符号表（cjkchar 逐字查表用），按「文件路径+大小」缓存。 */
     private val symbolCache = HashMap<String, Set<String>>()
 
-    private fun symbolTable(context: Context): Set<String>? {
-        val f = resolvedFile(context, currentSpec(context), "tokens") ?: return null
+    private fun symbolTable(context: Context, spec: AsrModelSpecs.Spec): Set<String>? {
+        val f = resolvedFile(context, spec, "tokens") ?: return null
         val key = f.absolutePath + ":" + f.length()
         synchronized(symbolCache) { symbolCache[key]?.let { return it } }
         return try {
@@ -447,9 +457,9 @@ object SpeechRecManager {
      * 所以只保留「每个字符都在符号表里」的词；过滤后为空就返回 null
      * （调用方回退 greedy_search，不启用热词），功能降级但不崩。
      */
-    private fun writeHotwords(context: Context, scriptText: String): File? {
+    private fun writeHotwords(context: Context, spec: AsrModelSpecs.Spec, scriptText: String): File? {
         return try {
-            val sym = symbolTable(context) ?: run {
+            val sym = symbolTable(context, spec) ?: run {
                 PlaybackLog.log("asr hotwords skipped: no symbol table")
                 return null
             }
@@ -470,7 +480,7 @@ object SpeechRecManager {
                 PlaybackLog.log("asr hotwords: 0 phrases survived symbol-table filter")
                 return null
             }
-            val f = File(modelDir(context), HOTWORDS_FILE)
+            val f = File(dirFor(context, spec), HOTWORDS_FILE)
             f.writeText(phrases.joinToString("\n") { "$it :1.5" })
             PlaybackLog.log("asr hotwords: ${phrases.size} phrases (symbol-filtered)")
             f
@@ -497,6 +507,7 @@ object SpeechRecManager {
         onProgress: (doneSec: Int, totalSec: Int) -> Unit,
         onWindowDone: (linesSoFar: List<LrcLine>, stableCount: Int, final: Boolean) -> Unit,
         isCancelled: () -> Boolean,
+        spec: AsrModelSpecs.Spec = currentSpec(context),
         onDone: (ok: Boolean, errMsg: String?, savedWhere: String?, lines: List<LrcLine>?) -> Unit
     ) {
         Thread {
@@ -506,7 +517,6 @@ object SpeechRecManager {
                 onDone(false, "已取消", null, null)
                 return@Thread
             }
-            val spec = currentSpec(context)
             val resolved = spec.files.mapNotNull { part ->
                 resolvedFile(context, spec, part.role)?.let { part.role to it }
             }.toMap()
@@ -571,7 +581,7 @@ object SpeechRecManager {
                     recognizeStreaming(
                         queue, spec, resolved,
                         spec.id == "ja" && prefs(context).getBoolean(KEY_JA_SHORT_WINDOWS, true),
-                        scriptText?.let { writeHotwords(context, it) },
+                        scriptText?.let { writeHotwords(context, spec, it) },
                         enhance,
                         { linesSoFar, stableCount, final ->
                             windowCount++
@@ -988,11 +998,12 @@ object SpeechRecManager {
                         }
                         val duration = raw.size / 16000.0
                         var previous = 0.0
-                        textTokens.mapIndexed { i, text ->
+                        val timed = textTokens.mapIndexed { i, text ->
                             val t = times.getOrNull(i)?.toDouble()?.takeIf { it.isFinite() } ?: previous
                             previous = t.coerceIn(previous, duration)
                             (start + previous) to text
                         }
+                        if (spec.id == "zh") AsrVocabulary.decodeChinese(timed) else timed
                     } finally {
                         stream.release()
                     }

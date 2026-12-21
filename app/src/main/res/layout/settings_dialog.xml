@@ -587,6 +587,14 @@
                 style="@style/SettingsHint"
                 android:text="@string/cover_fit_hint" />
 
+            <TextView
+                style="@style/SettingsLabel"
+                android:text="@string/folder_cover_label" />
+
+            <TextView
+                style="@style/SettingsHint"
+                android:text="@string/folder_cover_hint" />
+
             <!-- 3.0.6：歌曲排序（B 站粉丝要求：正序倒序 / 修改时间 / 收录时间） -->
             <View style="@style/SettingsDivider" />
 
@@ -729,6 +737,19 @@
             </LinearLayout>
 
 <LinearLayout style="@style/SettingsCard">
+
+            <Button
+                android:id="@+id/btnLinkLyrics"
+                style="@style/BtnStyle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/link_lyrics" />
+
+            <TextView
+                style="@style/SettingsHint"
+                android:text="@string/link_lyrics_hint" />
+
+            <View style="@style/SettingsDivider" />
 
             <CheckBox
                 android:id="@+id/chkAutoTrans"

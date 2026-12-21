@@ -128,6 +128,9 @@ class SearchAdapter(
             is Item.PlaylistItem -> {
                 val pl = playlists[item.index]
                 val h = holder as PlaylistHolder
+                applyCoverScale(h.cover, coverFullImage)
+                h.cover.setImageResource(R.drawable.ic_folder_tinted)
+                h.cover.bindPlaylistCover(pl, CoverLoader.folderCoverOf(pl.name), 120)
                 h.name.text = pl.name
                 h.name.setTextSize(uiSizeSp)
                 h.count.text = holder.itemView.context.getString(R.string.songs_count, pl.songs.size)
@@ -183,6 +186,7 @@ class SearchAdapter(
     }
 
     class PlaylistHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
+        val cover: ImageView = itemView.findViewById(R.id.imgCover)
         val name: TextView = itemView.findViewById(R.id.txtPlaylistName)
         val count: TextView = itemView.findViewById(R.id.txtPlaylistCount)
     }

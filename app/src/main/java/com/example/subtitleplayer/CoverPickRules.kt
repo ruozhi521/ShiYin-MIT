@@ -52,19 +52,17 @@ internal object CoverPickRules {
         "パッケージ画像", "有logo", "主图", "大图", "写真", "イラスト", "収録"
     )
 
-    /** 纯 RJ 号文件名（`RJ01234567.jpg` / `rj123456.png`）：DLsite 素材的直接命名习惯。 */
-    private val RJ_NAME = Regex("""^rj\d{4,}""")
+    // 只提升作品号本身和主图。RJ 前缀也常用于整套预览图。
+    private val RJ_NAME = Regex("""rj\d{4,}(?:[_ -](?:img[_ -])?main)?""")
+    private val SECONDARY = Regex(
+        """(?:^|[^a-z])(?:back|rear|sample|preview|screenshot|wallpaper|img_smp|thumb)(?:[^a-z]|$)|封底|背面|裏表紙|サンプル|截图|壁纸|预览"""
+    )
 
-    /**
-     * 给文件名分档：0 = 明确封面，1 = 可能是封面，2 = 看不出。
-     *
-     * 判分只看**文件名主干**（调用方可传带扩展名的原名，这里自行忽略扩展名不必要，
-     * 因为关键词不会命中常见扩展名，但 RJ 正则要容忍后面的 `_img_main` 之类尾巴）。
-     */
+    /** 0 明确封面，1 可能是封面，2 其他。背面、样图等仅用于兜底。 */
     fun tierOf(fileName: String): Int {
-        val n = fileName.lowercase(Locale.ROOT)
-        if (RJ_NAME.containsMatchIn(n)) return 0
-        if (TIER0.any { n.contains(it) }) return 0
+        val n = fileName.substringBeforeLast('.').lowercase(Locale.ROOT)
+        if (SECONDARY.containsMatchIn(n)) return 2
+        if (RJ_NAME.matches(n) || TIER0.any { n.contains(it) }) return 0
         if (TIER1.any { n.contains(it) }) return 1
         return 2
     }
@@ -82,7 +80,8 @@ internal object CoverPickRules {
         val ta = tierOf(a)
         val tb = tierOf(b)
         if (ta != tb) return ta - tb
-        return a.lowercase(Locale.ROOT).compareTo(b.lowercase(Locale.ROOT))
+        val byName = a.compareTo(b, ignoreCase = true)
+        return if (byName != 0) byName else a.compareTo(b)
     }
 
     /** 从候选里挑一个最强的；空列表返回 null。 */

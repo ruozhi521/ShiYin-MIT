@@ -13,7 +13,7 @@ import java.util.concurrent.Executors
 /**
  * 读取音频内嵌封面。
  * 链路：APIC/FLAC 字节级解析（安全）→ MMR embeddedPicture（仅非 MP3，防 JNI abort）→
- * MediaStore 专辑封面 → 歌单自定义封面。后台线程加载 + 简单内存缓存，避免重复解码。
+ * 手动文件夹封面 → 自动文件夹封面 → MediaStore 专辑封面。后台线程加载 + 简单内存缓存，避免重复解码。
  */
 object CoverLoader {
 
@@ -30,6 +30,10 @@ object CoverLoader {
     @Volatile
     private var folderCovers: Map<String, Uri> = emptyMap()
 
+    // 同一 URI 的图片也可能被覆盖。换表后旧请求只能写回旧缓存键。
+    @Volatile
+    private var folderRevision = 0L
+
     /** 每次下发封面表后最多记录 24 个不同事件，避免列表滚动刷满运行日志。 */
     private val coverLogKeys = mutableSetOf<String>()
 
@@ -43,14 +47,17 @@ object CoverLoader {
 
     /** 下发文件夹封面表（3.0.6）。曲库变化/扫描完成后调用。 */
     fun setFolderCovers(map: Map<String, Uri>) {
-        folderCovers = map
+        if (folderCovers !== map) {
+            folderCovers = map
+            folderRevision++
+        }
         synchronized(coverLogKeys) { coverLogKeys.clear() }
         PlaybackLog.log("cover: setFolderCovers size=${map.size} sample=${map.keys.take(6)}")
     }
 
     /** 查某个文件夹挑出的封面图（没有则 null）。树形目录行直接用它（3.0.6）。 */
     fun folderCoverOf(folder: String): Uri? = folderCovers[folder].also {
-        logCoverOnce("tree:$folder", "tree folder=$folder found=${it != null}")
+        logCoverOnce("folder:$folder", "folder=$folder found=${it != null}")
     }
 
     /**
@@ -65,7 +72,7 @@ object CoverLoader {
         targetSize: Int,
         callback: (Bitmap?) -> Unit
     ) {
-        val cacheKey = "foldercov:" + uri.toString() + "#" + targetSize
+        val cacheKey = "foldercov:$folderRevision#$uri#$targetSize"
         cacheGet(cacheKey)?.let {
             callback(it)
             return
@@ -75,6 +82,33 @@ object CoverLoader {
             val bmp = decodeContentScaled(appContext, uri, targetSize)
             if (bmp != null) cachePutCounted(cacheKey, bmp)
             mainHandler.post { callback(bmp) }
+        }
+    }
+
+    /** 文件夹卡片直接读扫描结果。仅在手动图和自动图均不可用时才读首曲。 */
+    internal fun loadPlaylistCover(
+        context: Context,
+        playlist: Playlist?,
+        automatic: Uri?,
+        targetSize: Int,
+        callback: (Bitmap?) -> Unit
+    ) {
+        fun firstSong() {
+            val song = playlist?.songs?.firstOrNull() ?: return callback(null)
+            // 避免再次尝试刚刚失败的文件夹图。自建歌单仍可用首曲所在目录兜底。
+            val folder = song.folder.takeUnless { it == playlist.name && automatic != null }
+            load(context, song.uri, targetSize, folder, song.size, callback)
+        }
+        fun autoCover() {
+            if (automatic == null) return firstSong()
+            loadFolderCover(context, automatic, targetSize) { bmp ->
+                if (bmp != null) callback(bmp) else firstSong()
+            }
+        }
+        val name = playlist?.name ?: return autoCover()
+        val custom = CoverManager.playlistCover(context, name) ?: return autoCover()
+        loadFile(context, custom, "pl:$name#$targetSize#$folderRevision", targetSize) { bmp ->
+            if (bmp != null) callback(bmp) else autoCover()
         }
     }
 
@@ -148,7 +182,7 @@ object CoverLoader {
         val custom = CoverManager.songCover(context, key, songSize)
         android.util.Log.d("ShiYinCover", "load uri=$key size=$targetSize custom=${custom?.toString() ?: "null"}")
         if (custom != null) {
-            loadFile(context, custom, cacheKey, targetSize) { bmp ->
+            loadFile(context, custom, "$cacheKey#custom", targetSize) { bmp ->
                 if (bmp != null) {
                     callback(bmp)
                 } else {
@@ -166,7 +200,7 @@ object CoverLoader {
     }
 
     /**
-     * 常规封面链：APIC/FLAC 字节级解析 → MMR 内嵌（仅非 MP3）→ 专辑封面 → 歌单自定义封面。
+     * 单曲优先使用内嵌图，再按手动文件夹图、自动文件夹图、系统专辑图的顺序兜底。
      * MP3 一律不走 MediaMetadataRetriever（乱码 metadata 会触发 native JNI abort，
      * 与 Scanner/ArtistLoader 同一套规避约定）；字节级解析对无 ID3 头的格式快速返回 null，开销可忽略。
      */
@@ -179,11 +213,14 @@ object CoverLoader {
         callback: (Bitmap?) -> Unit
     ) {
         val appContext = context.applicationContext
+        val fallbackKey = "$cacheKey#fallback:$folderRevision#$folder"
+        cacheGet(fallbackKey)?.let { return callback(it) }
         pool.execute {
+            var resolvedKey = cacheKey
             val bmp = try {
                 val pic = Id3LyricsParser.extractEmbeddedPicture(appContext, uri)
                     ?: Id3LyricsParser.extractFlacPicture(appContext, uri)
-                if (pic != null) {
+                val embedded = if (pic != null) {
                     decodeScaled(pic, targetSize)
                 } else if (isMp3(uri)) {
                     android.util.Log.d("ShiYinCover", "no apic/flac pic, skip mmr for mp3 uri=$uri")
@@ -191,21 +228,13 @@ object CoverLoader {
                 } else {
                     mmrEmbedded(appContext, uri, targetSize)
                 }
-                    // 专辑封面（文件夹 cover.jpg）兜底
+                if (embedded == null) resolvedKey = fallbackKey
+                embedded
+                    ?: folder?.let { CoverManager.playlistCover(appContext, it)?.path }
+                        ?.let { decodeFileScaled(it, targetSize) }
+                    ?: folder?.let { folderCovers[it] }
+                        ?.let { decodeContentScaled(appContext, it, targetSize) }
                     ?: albumArtFallback(appContext, uri, targetSize)
-                        // 3.0.6：文件夹里的图片当封面（不限制文件名/格式）
-                        ?: folder?.let { f ->
-                            val imageUri = folderCovers[f]
-                            logCoverOnce("song:$f", "song folder=$f found=${imageUri != null}")
-                            imageUri?.let { imgUri ->
-                                decodeContentScaled(appContext, imgUri, targetSize)
-                            }
-                        }
-                        // 歌单自定义封面兜底：文件夹设置了封面，里面歌曲同样显示
-                        ?: folder?.let { f ->
-                            CoverManager.playlistCover(appContext, f)
-                                ?.path?.let { path -> decodeFileScaled(path, targetSize) }
-                        }
             } catch (e: Exception) {
                 android.util.Log.d("ShiYinCover", "embedded fallback error uri=$uri err=${e.message}")
                 null
@@ -214,7 +243,7 @@ object CoverLoader {
                 android.util.Log.d("ShiYinCover", "cover not found uri=$uri folder=$folder")
             }
             if (bmp != null) {
-                cachePutCounted(cacheKey, bmp)
+                cachePutCounted(resolvedKey, bmp)
             }
             mainHandler.post { callback(bmp) }
         }
@@ -329,6 +358,7 @@ object CoverLoader {
 
     /** 清除缓存（设置/清除封面后调用；按前缀清除该 uri 的所有尺寸变体）。 */
     fun invalidate(cacheKey: String) {
+        if (cacheKey.startsWith("pl:")) folderRevision++
         synchronized(cache) { cache.removeByPrefix(cacheKey) }
     }
 

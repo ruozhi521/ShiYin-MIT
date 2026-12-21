@@ -2,6 +2,7 @@ package com.example.subtitleplayer
 
 import android.content.Context
 import android.content.ServiceConnection
+import android.graphics.Bitmap
 import android.net.Uri
 import android.view.View
 import android.widget.EditText
@@ -17,6 +18,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowAlertDialog
+import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowMediaPlayer
 import org.robolectric.shadows.util.DataSource
 
@@ -81,7 +83,7 @@ class PlaybackQueueTest {
         browser.row(0).itemView.performClick()
         open(b)
         activity.findViewById<View>(R.id.miniPlayer).performClick()
-        activity.findViewById<View>(R.id.imgCd).performLongClick()
+        activity.findViewById<View>(R.id.txtPlayerTitle).performLongClick()
         val menu = ShadowAlertDialog.getLatestAlertDialog()
         assertEquals(one.title, shadowOf(menu).title.toString())
         menu.dismiss()
@@ -97,6 +99,53 @@ class PlaybackQueueTest {
         assertEquals(one, service.currentSongSafe())
         assertEquals(other.title, browser.row(0).title.text.toString())
         assertEquals(a.songs, service.queueSnapshot())
+    }
+
+    @Test fun miniPlayerReturnsToLibrarySegmentEvenWhenQueueCameFromDiscover() {
+        field("queueSourcePage").set(activity, Page.DISCOVER)
+        type.getDeclaredMethod("selectModule", String::class.java)
+            .apply { isAccessible = true }.invoke(activity, "library")
+        activity.findViewById<View>(R.id.segArtists).performClick()
+        activity.findViewById<View>(R.id.miniPlayer).performClick()
+        activity.findViewById<View>(R.id.btnLyrics).performClick()
+        activity.onBackPressed()
+        assertEquals(Page.PLAYER, field("page").get(activity))
+        activity.findViewById<View>(R.id.btnBackSongs).performClick()
+        assertEquals(Page.LIBRARY, field("page").get(activity))
+        assertEquals("library", field("currentModule").get(activity))
+        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.recyclerArtists).visibility)
+        assertEquals(View.GONE, activity.findViewById<View>(R.id.pageDiscover).visibility)
+    }
+
+    @Test fun lyricsDirectBackPreservesBrowsedFolderAndQueue() {
+        bind()
+        open(a)
+        val browser = activity.findViewById<RecyclerView>(R.id.recyclerSongs)
+        browser.row(0).itemView.performClick()
+        activity.onBackPressed()
+        open(b)
+        activity.getSharedPreferences("player", Context.MODE_PRIVATE).edit().putInt("back_step", 1).apply()
+        activity.findViewById<View>(R.id.miniPlayer).performClick()
+        activity.findViewById<View>(R.id.btnLyrics).performClick()
+        activity.findViewById<View>(R.id.btnBackLyrics).performClick()
+        assertEquals(Page.PLAYLIST, field("page").get(activity))
+        assertEquals(other.title, browser.row(0).title.text.toString())
+        assertEquals(a.songs, service.queueSnapshot())
+    }
+
+    @Test fun coverZoomRequiresLongPress() {
+        field("currentCoverBmp").set(activity, Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888))
+        activity.findViewById<View>(R.id.miniPlayer).performClick()
+        val cover = activity.findViewById<View>(R.id.imgCd)
+        val previous = ShadowDialog.getLatestDialog()
+        cover.performClick()
+        assertSame(previous, ShadowDialog.getLatestDialog())
+        assertTrue(cover.performLongClick())
+        val zoom = checkNotNull(ShadowDialog.getLatestDialog())
+        assertNotSame(previous, zoom)
+        assertTrue(zoom.isShowing)
+        assertEquals(android.graphics.Color.BLACK, zoom.window!!.statusBarColor)
+        zoom.dismiss()
     }
 
     @Test fun customOrderAndRecentFolderSurvivePreviewMetadataRefresh() {

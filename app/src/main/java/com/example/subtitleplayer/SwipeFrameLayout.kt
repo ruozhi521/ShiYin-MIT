@@ -3,79 +3,92 @@ package com.example.subtitleplayer
 import android.content.Context
 import android.util.AttributeSet
 import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.widget.LinearLayout
+import kotlin.math.abs
 
-/**
- * 在 dispatchTouchEvent 层自行识别水平/垂直滑动（不依赖系统手势检测器）：
- * 无论子控件（CD 封面、RecyclerView 等）是否消费触摸，从页面任意位置
- * 发起的滑动切换都有效；坐标全部使用相对本布局的本地坐标，避免全面屏
- * 状态栏/刘海导致的屏幕坐标换算偏差。
- */
+/** 播放页和歌词页。横滑时布局自身也会移动，用屏幕坐标计算手指位移。 */
 class SwipeFrameLayout @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null
 ) : LinearLayout(context, attrs) {
 
-    /**
-     * 水平滑动回调。
-     * @param direction > 0 表示左滑，< 0 表示右滑
-     * @param downYLocal 手指按下点相对本布局顶部的 Y 坐标（本地坐标系）
-     */
-    var onHorizontalSwipe: ((direction: Int, downYLocal: Float) -> Unit)? = null
+    var isCurrentPage: () -> Boolean = { true }
+    var allowSwipeAt: (Float) -> Boolean = { true }
+    var swipeLeft = true
+    var onDrag: ((Float) -> Unit)? = null
+    var onRelease: ((Boolean) -> Unit)? = null
+    var onVerticalSwipe: ((Int) -> Unit)? = null
 
-    /**
-     * 垂直滑动回调（1.33：播放页上下滑切歌）。
-     * @param direction > 0 表示上滑（手指上移），< 0 表示下滑（手指下移）
-     */
-    var onVerticalSwipe: ((direction: Int) -> Unit)? = null
-
+    private val slop = ViewConfiguration.get(context).scaledTouchSlop
+    private var startX = 0f
+    private var startY = 0f
     private var lastX = 0f
-    private var accX = 0f
-    private var accY = 0f
-    private var downYLocal = 0f
-    private var active = false
-    private var swiped = false
+    private var tracking = false
+    private var captured = false
+    private var dragging = false
+
+    private fun cancelChildren(ev: MotionEvent) {
+        if (captured) return
+        captured = true
+        val cancel = MotionEvent.obtain(ev)
+        cancel.action = MotionEvent.ACTION_CANCEL
+        super.dispatchTouchEvent(cancel)
+        cancel.recycle()
+    }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                lastX = ev.x
-                downYLocal = ev.y
-                accX = 0f
-                accY = 0f
-                active = true
-                swiped = false
-                // 关键：强制消费 DOWN，让父级持续把 MOVE/UP 分发给本布局。
-                // 否则按下点落在不消费触摸的区域（CD 封面等）时，DOWN 无 target，
-                // 父级会拦截后续 MOVE，手势检测将永远收不到事件。
-                super.dispatchTouchEvent(ev)
-                return true
-            }
-            MotionEvent.ACTION_MOVE -> {
-                if (active && !swiped) {
-                    val dx = ev.x - lastX
-                    lastX = ev.x
-                    accX += dx
-                    // 净垂直位移（相对按下点），横竖判定共用
-                    accY = ev.y - downYLocal
-                    // 水平位移 ≥ 60px 且明显水平主导（2 倍于垂直）即判定为横滑
-                    if (Math.abs(accX) >= 60 && Math.abs(accX) >= Math.abs(accY) * 2) {
-                        // accX > 0 = 手指右移（右滑），accX < 0 = 手指左移（左滑）
-                        onHorizontalSwipe?.invoke(if (accX > 0) -1 else 1, downYLocal)
-                        swiped = true
-                    } else if (Math.abs(accY) >= 60 && Math.abs(accY) >= Math.abs(accX) * 2) {
-                        // 垂直主导：上滑 = 下一首，下滑 = 上一首
-                        onVerticalSwipe?.invoke(if (accY < 0) 1 else -1)
-                        swiped = true
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            if (!isCurrentPage()) return false
+            startX = ev.rawX
+            startY = ev.rawY
+            lastX = startX
+            tracking = allowSwipeAt(ev.y)
+            dragging = false
+            captured = false
+            super.dispatchTouchEvent(ev)
+            return true
+        }
+        if (tracking && !isCurrentPage()) {
+            cancelChildren(ev)
+            tracking = false
+        }
+        if (tracking) {
+            val dx = ev.rawX - startX
+            val dy = ev.rawY - startY
+            val distance = if (swipeLeft) -dx else dx
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    if (!dragging && dx * dx + dy * dy > slop * slop) {
+                        // 播放页一旦移出触摸容差就撤销子控件长按，包括斜滑和反向滑动。
+                        if (onVerticalSwipe != null) cancelChildren(ev)
+                        if (distance >= abs(dy) * 2 && distance > slop) {
+                            cancelChildren(ev)
+                            dragging = true
+                        } else if (abs(dy) >= abs(dx) * 2) {
+                            if (onVerticalSwipe == null) {
+                                tracking = false // 歌词列表自行滚动
+                            } else if (abs(dy) >= maxOf(60, slop * 2)) {
+                                tracking = false
+                                onVerticalSwipe?.invoke(if (dy < 0) 1 else -1)
+                            }
+                        }
+                    }
+                    if (dragging) {
+                        onDrag?.invoke(ev.rawX - lastX)
+                        lastX = ev.rawX
                     }
                 }
-                return super.dispatchTouchEvent(ev)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+                    tracking = false
+                    if (ev.actionMasked == MotionEvent.ACTION_POINTER_DOWN) cancelChildren(ev)
+                    if (dragging) {
+                        val threshold = minOf(width * 0.22f, 72 * resources.displayMetrics.density)
+                        onRelease?.invoke(ev.actionMasked == MotionEvent.ACTION_UP && distance >= threshold)
+                    }
+                }
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                active = false
-                return super.dispatchTouchEvent(ev)
-            }
-            else -> return super.dispatchTouchEvent(ev)
         }
+        return captured || super.dispatchTouchEvent(ev)
     }
 }

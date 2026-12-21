@@ -14,7 +14,7 @@ import java.util.zip.CheckedOutputStream
 
 /** 缓存 SAF 列举结果而非展示歌单。每次扫描仍重新执行跨目录消歧、封面继承及隐藏过滤。 */
 internal class HybridDirectoryIndex private constructor(
-    private val file: File, private val roots: List<String>, private val token: Long,
+    private val file: File, private val legacy: File, private val roots: List<String>, private val token: Long,
     private val media: Map<String, MediaHint>?, private val stamp: (String) -> Long,
     private val current: () -> Boolean
 ) {
@@ -38,6 +38,8 @@ internal class HybridDirectoryIndex private constructor(
     private var hiddenCount = 0
     private var hiddenReused = 0
     private var markerCount = 0
+    private var source = "fresh"
+    // 保留格式 1 的时间字段，兼容从 3.1.8 / 3.1.9 升级。过期判断改由变动检测和轮查承担。
     private var baseTime = System.currentTimeMillis()
 
     val seeded get() = old.isNotEmpty()
@@ -49,6 +51,7 @@ internal class HybridDirectoryIndex private constructor(
         if (media == null) return
         val t = System.nanoTime()
         old = try { load() } catch (it: Exception) {
+            source = "corrupt"
             PlaybackLog.log("hybrid index reset: ${it.javaClass.simpleName}")
             emptyMap()
         }
@@ -144,31 +147,45 @@ internal class HybridDirectoryIndex private constructor(
         val t = System.nanoTime()
         synchronized(lock) {
             if (!current() || token != LibraryCache.generation) return
-            if (!valid) file.delete()
-            else try {
+            if (!valid) {
+                file.delete()
+                legacy.delete()
+            } else try {
                 save()
+                // 新快照原子提交成功后，才可删除旧缓存。取消和写入失败都保留上次完整快照。
+                legacy.delete()
             } catch (e: Exception) {
                 valid = false
-                file.delete()
                 PlaybackLog.log("hybrid save failed: ${e.javaClass.simpleName}")
             }
         }
         PlaybackLog.log("hybrid: mode=${if (!enabled) "saf" else if (seeded) "delta" else "baseline"} " +
             "media=${media?.size ?: 0} mediaTags=$mediaTags saf=$queried reused=$reused " +
             "unavailable=$unavailable hidden=$hiddenCount hiddenReused=$hiddenReused nomedia=$markerCount " +
-            "valid=$valid mediaMs=$mediaMs lookupMs=$lookupMs " +
+            "valid=$valid source=$source mediaMs=$mediaMs lookupMs=$lookupMs " +
             "stampMs=${stampNs/1_000_000} saveMs=${(System.nanoTime()-t)/1_000_000}")
     }
 
     private fun load(): Map<String,Folder> = synchronized(lock) {
-        if (!file.isFile || file.length() > LIMIT) return emptyMap()
+        val snapshot = if (file.isFile) file else legacy
+        if (!snapshot.isFile) return emptyMap()
+        if (snapshot.length() > LIMIT) {
+            source = "too_large"
+            return emptyMap()
+        }
         val crc = CRC32()
         val map = linkedMapOf<String,Folder>()
-        file.inputStream().buffered().use { stream ->
+        snapshot.inputStream().buffered().use { stream ->
             val input = DataInputStream(CheckedInputStream(stream,crc))
-            if (input.readInt() != FORMAT || input.readUTF() != roots.joinToString("\n")) return emptyMap()
+            if (input.readInt() != FORMAT) {
+                source = "format_changed"
+                return emptyMap()
+            }
+            if (input.readUTF() != roots.joinToString("\n")) {
+                source = "roots_changed"
+                return emptyMap()
+            }
             val base = input.readLong()
-            if (System.currentTimeMillis()-base !in 0L..MAX_AGE) return emptyMap()
             val rotation = input.readInt()
             require(rotation in 0 until ROTATION)
             val count = input.readInt()
@@ -186,6 +203,7 @@ internal class HybridDirectoryIndex private constructor(
             }
             val checksum = crc.value
             require(input.readLong() == checksum && input.read() == -1)
+            source = if (snapshot == legacy) "legacy" else "persistent"
             baseTime = base
             turn = rotation
         }
@@ -235,9 +253,9 @@ internal class HybridDirectoryIndex private constructor(
         private const val NAME = "saf-directories.bin"
         private const val FORMAT = 1
         private const val LIMIT = 32L*1024*1024
-        private const val MAX_AGE = 24L*60*60*1000
         private const val ROTATION = 32
         fun clear(context: Context) = synchronized(lock) {
+            File(context.noBackupFilesDir,NAME).delete()
             File(context.cacheDir,NAME).delete()
         }
 
@@ -246,8 +264,10 @@ internal class HybridDirectoryIndex private constructor(
             current: () -> Boolean, audio: (Row) -> Boolean,
             stamp: ((String) -> Long)? = null
         ): HybridDirectoryIndex? {
-            val file = File(context.cacheDir,NAME)
-            if (!requested && !file.exists()) return null
+            // 索引属于本机曲库，不能随清理缓存丢失，也不应通过云备份带到另一台设备。
+            val file = File(context.noBackupFilesDir, NAME)
+            val legacy = File(context.cacheDir, NAME)
+            if (!requested && !file.exists() && !legacy.exists()) return null
             val roots = trees.map { MediaHints.root(it) ?: return null }
             if (roots.distinct().size != roots.size || roots.any { a -> roots.any { b -> a.startsWith("$b/") } }) return null
             val t = System.nanoTime()
@@ -261,7 +281,7 @@ internal class HybridDirectoryIndex private constructor(
             }
             val elapsed = (System.nanoTime()-t)/1_000_000
             val readStamp = stamp ?: runCatching { MediaHints.stamps(context) }.getOrNull() ?: { _:String -> 0L }
-            return HybridDirectoryIndex(file,roots,token,media,readStamp,current).also {
+            return HybridDirectoryIndex(file,legacy,roots,token,media,readStamp,current).also {
                 it.mediaMs = elapsed
                 it.prepare(audio)
             }

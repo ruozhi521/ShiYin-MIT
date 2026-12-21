@@ -136,6 +136,107 @@ class FolderCoverTest {
     }
 
     @Test
+    fun `直接授权作品目录时也识别一级画像目录`() {
+        val root = LibraryScanner.DEFAULT_FOLDER
+        val covers = pick(setOf(root), mapOf(
+            "画像" to listOf("RJ123456_img_main.jpg" to uri),
+            "壁纸" to listOf("cover.jpg" to Uri.parse("content://covers/other"))
+        ))
+        assertEquals(uri, covers[root])
+    }
+
+    @Test
+    fun `分碟能继承专门的图片目录但不能借走另一碟的图`() {
+        val disc = Uri.parse("content://covers/disc")
+        val covers = pick(setOf("A/Disc1", "A/Disc2/Audio", "B"), mapOf(
+            "A/Images" to listOf("封面.jpg" to uri),
+            "A/Disc2" to listOf("cover.jpg" to disc)
+        ))
+        assertEquals(uri, covers["A/Disc1"])
+        assertEquals(disc, covers["A/Disc2/Audio"])
+        assertNull(covers["B"])
+    }
+
+    @Test
+    fun `同名候选的选择不随图片目录枚举顺序变化`() {
+        val a = "A/图片" to listOf("cover.jpg" to uri)
+        val b = "A/画像" to listOf("cover.jpg" to Uri.parse("content://covers/other"))
+        val first = pick(setOf("A"), mapOf(a, b))
+        assertNotNull(first["A"])
+        assertEquals(first, pick(setOf("A"), mapOf(b, a)))
+    }
+
+    @Test
+    fun `缓存重载后网格和树形叶子直接读自动图且重扫能重读同一地址`() {
+        val song = Song("track", Uri.parse("content://covers/track.mp3"), "A/B")
+        val pl = Playlist(song.folder, listOf(song))
+        val covers = pick(setOf(pl.name), mapOf("A" to listOf("cover.jpg" to uri)))
+        LibraryCache.save(context, MusicLibrary(listOf(pl), pl.songs, emptyMap(), covers))
+        val restored = checkNotNull(LibraryCache.load(context))
+        assertEquals(covers, restored.folderCovers)
+        val bytes = image("png")
+        val resolver = shadowOf(context.contentResolver)
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        resolver.registerInputStreamSupplier(uri) {
+            reads.incrementAndGet()
+            ByteArrayInputStream(bytes)
+        }
+        val songReads = java.util.concurrent.atomic.AtomicInteger()
+        resolver.registerInputStreamSupplier(song.uri) {
+            songReads.incrementAndGet()
+            ByteArrayInputStream(ByteArray(0))
+        }
+        fun awaitImage(view: android.widget.ImageView) {
+            val end = System.nanoTime() + 5_000_000_000L
+            while (System.nanoTime() < end) {
+                shadowOf(android.os.Looper.getMainLooper()).idle()
+                if (view.drawable is android.graphics.drawable.BitmapDrawable) return
+                Thread.sleep(10)
+            }
+            fail("没有加载文件夹图片")
+        }
+        val parent = android.widget.FrameLayout(android.view.ContextThemeWrapper(context, R.style.Theme_SubtitlePlayer))
+        val grid = PlaylistGridAdapter({}, {})
+        grid.submit(listOf(Playlist("全部歌曲", listOf(song))) + restored.playlists)
+        val card = grid.onCreateViewHolder(parent, 0)
+        val tree = FolderTreeAdapter({}, {}, {})
+        tree.submit(listOf(TreeNode("B", pl.name, 1, pl)))
+        val row = tree.onCreateViewHolder(parent, 0)
+        try {
+            CoverLoader.setFolderCovers(restored.folderCovers)
+            grid.onBindViewHolder(card, 1)
+            awaitImage(card.cover)
+            tree.onBindViewHolder(row, 0)
+            awaitImage(row.cover)
+            assertEquals(4, reads.get())
+            CoverLoader.setFolderCovers(covers)
+            grid.onBindViewHolder(card, 1)
+            awaitImage(card.cover)
+            assertEquals(6, reads.get())
+
+            // 含本层歌曲的目录行也必须优先用手动图，清除后再读自动图。
+            val manual = Uri.parse("content://covers/manual.png")
+            resolver.registerInputStreamSupplier(manual) { ByteArrayInputStream(bytes) }
+            assertNotNull(CoverManager.setPlaylistCover(context, pl.name, manual))
+            CoverLoader.invalidate("pl:" + pl.name)
+            val dir = TreeNode("B", pl.name, 1, pl)
+            dir.children.add(TreeNode("C", "A/B/C", 2, null))
+            tree.submit(listOf(dir))
+            tree.onBindViewHolder(row, 0)
+            awaitImage(row.cover)
+            assertEquals(6, reads.get())
+            CoverManager.clearPlaylistCover(context, pl.name)
+            CoverLoader.invalidate("pl:" + pl.name)
+            tree.onBindViewHolder(row, 0)
+            awaitImage(row.cover)
+            assertEquals(8, reads.get())
+            assertEquals(0, songReads.get())
+        } finally {
+            CoverLoader.setFolderCovers(emptyMap())
+        }
+    }
+
+    @Test
     fun `多根扫描不能把前一个根的候选图片带到下一个根`() {
         val provider = object : android.content.ContentProvider() {
             override fun onCreate() = true
